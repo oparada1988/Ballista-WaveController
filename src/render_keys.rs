@@ -3,10 +3,14 @@ use crate::draw::{
     fill_rounded_rect, fit_font_size, measure_text_px, stroke_arc, stroke_line, stroke_polyline,
     stroke_rounded_rect, TextAlign,
 };
+use crate::game_art::{
+    blit_premultiplied, find_local_steam_art, get_cached_backdrop, BackdropMode, ResolvedGameArt,
+};
 use crate::icons::{draw_resolved_icon, draw_symbolic_icon, BadgeKind, SymIcon};
 use crate::render_dial::{
-    format_volume, render_hardware_dial, render_monitor_mix_dial, render_volume_dial,
-    DialRenderParams, DialStyle, HardwareTelemetry, VolumeFormat, WavePalette,
+    format_volume, render_hardware_dial, render_monitor_mix_dial_2x, render_volume_dial,
+    render_volume_dial_2x, DialRenderParams, DialStyle, HardwareTelemetry, VolumeFormat,
+    WavePalette,
 };
 use std::path::Path;
 use tiny_skia::Pixmap;
@@ -138,7 +142,9 @@ pub fn smart_shorten_effect_name(name: &str, fx_id: &str) -> String {
     s
 }
 
-/// Renders a clean 144x144 transparent-background LCD key for ChannelMaster / SubMix / MixMaster.
+/// Renders a clean 144x144 LCD key for ChannelMaster / SubMix / MixMaster.
+/// When `game_art` is provided, renders rounded game artwork with a readability scrim
+/// mirroring WaveController's `hide_title_overlay` setting.
 #[allow(clippy::too_many_arguments)]
 pub fn render_fader_key(
     connected: bool,
@@ -151,6 +157,7 @@ pub fn render_fader_key(
     key_mode: &str,
     is_mic: bool,
     accent: [u8; 4],
+    game_art: Option<&ResolvedGameArt>,
 ) -> Pixmap {
     let mut pm = Pixmap::new(144, 144).unwrap();
 
@@ -162,31 +169,58 @@ pub fn render_fader_key(
         return pm;
     }
 
-    if muted {
-        draw_active_accent_wash(&mut pm, [239, 68, 68, 255], 0.32);
-    } else if key_mode == "link" || key_mode == "cycle_device" {
-        draw_active_accent_wash(&mut pm, accent, 0.24);
-    }
-
-    let tint = if muted {
-        [248, 113, 113, 255]
-    } else {
-        [244, 248, 255, 255]
-    };
-    if muted {
-        let m_ic = if is_mic {
-            SymIcon::MicMuted
+    let mut has_game_art = false;
+    let mut hide_title = false;
+    if let Some(art) = game_art {
+        let mode = if art.hide_title_overlay {
+            BackdropMode::KeyClean
         } else {
-            SymIcon::VolumeMuted
+            BackdropMode::KeyWithTitle
         };
-        draw_symbolic_icon(&mut pm, m_ic, 72.0, 50.0, 56, tint);
-    } else if !draw_resolved_icon(&mut pm, icon_ident, 72.0, 50.0, 52, [74, 222, 128, 255], true) {
-        let ic = if is_mic { SymIcon::Mic } else { SymIcon::VolumeHigh };
-        draw_symbolic_icon(&mut pm, ic, 72.0, 50.0, 56, [74, 222, 128, 255]);
+        if let Some(bg) = get_cached_backdrop(art, 140, 140, 16.0, mode, muted) {
+            blit_premultiplied(&mut pm, &bg, 2, 2);
+            let bd = if muted {
+                [239, 68, 68, 235]
+            } else {
+                [255, 255, 255, 36]
+            };
+            stroke_rounded_rect(&mut pm, 2.0, 2.0, 140.0, 140.0, 16.0, bd, if muted { 2.0 } else { 1.2 });
+            has_game_art = true;
+            hide_title = art.hide_title_overlay;
+        }
     }
 
-    let title_sz = fit_font_size(title, 14.0, 11.0, 128.0, true);
-    draw_text(&mut pm, title, 72.0, 104.0, title_sz, 128.0, true, TextAlign::Center, [246, 248, 255, 255], true);
+    if !has_game_art {
+        if muted {
+            draw_active_accent_wash(&mut pm, [239, 68, 68, 255], 0.32);
+        } else if key_mode == "link" || key_mode == "cycle_device" {
+            draw_active_accent_wash(&mut pm, accent, 0.24);
+        }
+
+        let tint = if muted {
+            [248, 113, 113, 255]
+        } else {
+            [244, 248, 255, 255]
+        };
+        if muted {
+            let m_ic = if is_mic {
+                SymIcon::MicMuted
+            } else {
+                SymIcon::VolumeMuted
+            };
+            draw_symbolic_icon(&mut pm, m_ic, 72.0, 50.0, 56, tint);
+        } else if !draw_resolved_icon(&mut pm, icon_ident, 72.0, 50.0, 52, [74, 222, 128, 255], true) {
+            let ic = if is_mic { SymIcon::Mic } else { SymIcon::VolumeHigh };
+            draw_symbolic_icon(&mut pm, ic, 72.0, 50.0, 56, [74, 222, 128, 255]);
+        }
+    } else if muted {
+        draw_symbolic_icon(&mut pm, SymIcon::VolumeMuted, 122.0, 22.0, 22, [248, 113, 113, 255]);
+    }
+
+    if !(has_game_art && hide_title) {
+        let title_sz = fit_font_size(title, 14.0, 11.0, 128.0, true);
+        draw_text(&mut pm, title, 72.0, 104.0, title_sz, 128.0, true, TextAlign::Center, [246, 248, 255, 255], true);
+    }
 
     let sub_str = if muted {
         "MUTED".to_string()
@@ -214,10 +248,13 @@ pub fn render_fader_key(
     };
     let sub_col = if muted {
         [248, 113, 113, 255]
+    } else if has_game_art {
+        [236, 240, 248, 255]
     } else {
         [156, 170, 192, 255]
     };
-    draw_text(&mut pm, &sub_str, 72.0, 125.0, 11.5, 128.0, muted, TextAlign::Center, sub_col, true);
+    let sub_sz = if has_game_art && hide_title { 13.0 } else { 11.5 };
+    draw_text(&mut pm, &sub_str, 72.0, 125.0, sub_sz, 128.0, muted || (has_game_art && hide_title), TextAlign::Center, sub_col, true);
 
     pm
 }
@@ -793,8 +830,9 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
     let blue = [53, 132, 228, 255];
     let amber = [245, 158, 11, 255];
 
-    // 1. assets/icon.png (256x256 Ballista Store Icon)
-    {
+    // 1. assets/icon.png — preserve handcrafted official WaveController icon if present
+    let icon_path = assets_dir.join("icon.png");
+    if !icon_path.is_file() {
         let mut icon = Pixmap::new(256, 256).unwrap();
         fill_linear_gradient(
             &mut icon,
@@ -812,12 +850,9 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
             ],
         );
         stroke_rounded_rect(&mut icon, 4.0, 4.0, 248.0, 248.0, 46.0, [145, 70, 255, 165], 4.0);
-        // Subtle glow halo
         fill_circle(&mut icon, 128.0, 114.0, 74.0, [145, 70, 255, 42]);
         fill_circle(&mut icon, 128.0, 114.0, 50.0, [56, 189, 248, 36]);
-        // Crisp luminous waveform logo
         draw_symbolic_icon(&mut icon, SymIcon::WaveLogo, 128.0, 108.0, 134, [240, 232, 255, 255]);
-        // Mini 3-channel VU mixer bars at bottom
         let bars = [
             (46.0f32, 174.0f32, 42.0f32, [61, 179, 86, 255]),
             (107.0, 174.0, 42.0, [145, 70, 255, 255]),
@@ -829,11 +864,11 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
             fill_circle(&mut icon, bx + bw * 0.72, by + 5.0, 7.0, [255, 255, 255, 255]);
         }
         draw_text(&mut icon, "WAVECONTROLLER", 128.0, 224.0, 17.0, 224.0, true, TextAlign::Center, [232, 236, 248, 255], true);
-        icon.save_png(assets_dir.join("icon.png")).map_err(|e| e.to_string())?;
+        icon.save_png(&icon_path).map_err(|e| e.to_string())?;
     }
 
-    // Build reusable showcase dials
-    let d_xlr = render_volume_dial(&DialRenderParams {
+    // Build reusable showcase dials (HiDPI 2x for 16:9 Screenshot 1, 1x for Screenshot 2)
+    let p_xlr = DialRenderParams {
         style: DialStyle::Wave,
         volume_format: VolumeFormat::Percent,
         title: "Wave XLR",
@@ -857,8 +892,9 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
         is_linked: true,
         palette: WavePalette::midnight(purple),
         device_flash: None,
-    });
-    let d_spotify = render_volume_dial(&DialRenderParams {
+        game_art: None,
+    };
+    let p_spotify = DialRenderParams {
         style: DialStyle::Wave,
         volume_format: VolumeFormat::Percent,
         title: "Spotify",
@@ -879,8 +915,9 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
         is_linked: false,
         palette: WavePalette::midnight(green),
         device_flash: None,
-    });
-    let d_personal = render_volume_dial(&DialRenderParams {
+        game_art: None,
+    };
+    let p_personal = DialRenderParams {
         style: DialStyle::Wave,
         volume_format: VolumeFormat::Percent,
         title: "Personal Mix",
@@ -901,8 +938,16 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
         is_linked: false,
         palette: WavePalette::midnight(green),
         device_flash: None,
-    });
-    let d_mon = render_monitor_mix_dial(true, true, 62, WavePalette::midnight(blue));
+        game_art: None,
+    };
+    let d_xlr_2x = render_volume_dial_2x(&p_xlr);
+    let d_spotify_2x = render_volume_dial_2x(&p_spotify);
+    let d_personal_2x = render_volume_dial_2x(&p_personal);
+    let d_mon_2x = render_monitor_mix_dial_2x(true, true, 62, WavePalette::midnight(blue));
+
+    let d_xlr = render_volume_dial(&p_xlr);
+    let d_spotify = render_volume_dial(&p_spotify);
+    let d_personal = render_volume_dial(&p_personal);
 
     let d_dx_xlr = render_volume_dial(&DialRenderParams {
         style: DialStyle::Dx,
@@ -928,6 +973,7 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
         is_linked: true,
         palette: WavePalette::midnight(purple),
         device_flash: None,
+        game_art: None,
     });
     let d_dx_mute = render_volume_dial(&DialRenderParams {
         style: DialStyle::Dx,
@@ -950,12 +996,14 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
         is_linked: false,
         palette: WavePalette::midnight(blue),
         device_flash: None,
+        game_art: None,
     });
     let d_hw = render_hardware_dial(true, true, "Clipguard", "ACTIVE", true, amber, WavePalette::midnight(amber));
     let d_fx = render_fx_dial(true, "Wave XLR", true, purple);
 
-    // 2. assets/thumbnail.png (512x288 Ballista Store Thumbnail)
-    {
+    // 2. assets/thumbnail.png — preserve handcrafted official hero banner if present
+    let thumb_path = assets_dir.join("thumbnail.png");
+    if !thumb_path.is_file() {
         let mut thumb = Pixmap::new(512, 288).unwrap();
         fill_linear_gradient(
             &mut thumb,
@@ -975,26 +1023,51 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
         draw_symbolic_icon(&mut thumb, SymIcon::WaveLogo, 44.0, 40.0, 38, purple);
         draw_text(&mut thumb, "WaveController", 72.0, 42.0, 24.0, 320.0, true, TextAlign::Left, [244, 246, 255, 255], true);
         draw_text(&mut thumb, "Native Rust Audio Mixer & Elgato Wave Suite", 72.0, 62.0, 12.5, 420.0, false, TextAlign::Left, [164, 172, 192, 255], false);
-
-        // Four featured dials (Wave & DX showcase)
         blit_pixmap(&mut thumb, &d_xlr, 46, 80);
         blit_pixmap(&mut thumb, &d_spotify, 266, 80);
         blit_pixmap(&mut thumb, &d_dx_xlr, 46, 186);
         blit_pixmap(&mut thumb, &d_personal, 266, 186);
-        thumb.save_png(assets_dir.join("thumbnail.png")).map_err(|e| e.to_string())?;
+        thumb.save_png(&thumb_path).map_err(|e| e.to_string())?;
     }
 
-    // 3. store/screenshots/01-wave-dials.png (848x180 full 4-dial Stream Deck + strip)
+    // 3. store/screenshots/01-wave-dials.png (900x506 16:9 HiDPI 2x2 showcase grid)
     {
-        let mut s1 = Pixmap::new(848, 180).unwrap();
-        fill_rounded_rect(&mut s1, 0.0, 0.0, 848.0, 180.0, 0.0, [14, 14, 18, 255]);
-        draw_text(&mut s1, "WaveController · Stream Deck + Wave Dials (30 FPS Stereo VU & Touch Controls)", 24.0, 32.0, 15.0, 800.0, true, TextAlign::Left, [234, 238, 248, 255], false);
-        fill_rounded_rect(&mut s1, 18.0, 50.0, 812.0, 112.0, 14.0, [8, 8, 11, 255]);
-        stroke_rounded_rect(&mut s1, 18.0, 50.0, 812.0, 112.0, 14.0, [48, 50, 64, 255], 1.5);
-        blit_pixmap(&mut s1, &d_xlr, 24, 56);
-        blit_pixmap(&mut s1, &d_spotify, 224, 56);
-        blit_pixmap(&mut s1, &d_personal, 424, 56);
-        blit_pixmap(&mut s1, &d_mon, 624, 56);
+        let mut s1 = Pixmap::new(900, 506).unwrap();
+        fill_linear_gradient(
+            &mut s1,
+            0.0,
+            0.0,
+            900.0,
+            506.0,
+            0.0,
+            (0.0, 0.0),
+            (900.0, 506.0),
+            &[
+                (0.0, [18, 16, 28, 255]),
+                (0.55, [13, 14, 19, 255]),
+                (1.0, [12, 16, 22, 255]),
+            ],
+        );
+        draw_text(
+            &mut s1,
+            "WaveController · Stream Deck + Wave Dials (30 FPS Stereo VU & Touch Controls)",
+            38.0,
+            40.0,
+            18.0,
+            824.0,
+            true,
+            TextAlign::Left,
+            [238, 242, 252, 255],
+            false,
+        );
+        fill_rounded_rect(&mut s1, 28.0, 58.0, 844.0, 426.0, 18.0, [8, 8, 12, 255]);
+        stroke_rounded_rect(&mut s1, 28.0, 58.0, 844.0, 426.0, 18.0, [52, 54, 70, 255], 1.8);
+
+        // 2x2 HiDPI (400x200 each) with crisp 14px gutter
+        blit_pixmap(&mut s1, &d_xlr_2x, 42, 70);
+        blit_pixmap(&mut s1, &d_spotify_2x, 458, 70);
+        blit_pixmap(&mut s1, &d_personal_2x, 42, 276);
+        blit_pixmap(&mut s1, &d_mon_2x, 458, 276);
         s1.save_png(shots_dir.join("01-wave-dials.png")).map_err(|e| e.to_string())?;
     }
 
@@ -1009,7 +1082,7 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
         blit_pixmap(&mut s2, &d_hw, 624, 48);
 
         let keys = [
-            render_fader_key(true, "Wave XLR", "Master", "elgato-wave-xlr-symbolic", 82, false, VolumeFormat::Percent, "toggle", true, purple),
+            render_fader_key(true, "Wave XLR", "Master", "elgato-wave-xlr-symbolic", 82, false, VolumeFormat::Percent, "toggle", true, purple, None),
             render_fx_key(true, "Wave XLR", true, purple),
             render_effect_key(true, "AI Denoise", "dsp_noise_suppression", "AI", true, true, [56, 189, 248, 255]),
             render_effect_key(true, "Vocal EQ", "dsp_equalizer", "EQ", true, true, purple),
@@ -1026,4 +1099,324 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn scale_pixmap(src: &Pixmap, dst_w: u32, dst_h: u32) -> Pixmap {
+    let mut unpre = image::RgbaImage::new(src.width(), src.height());
+    let sdata = src.data();
+    for y in 0..src.height() {
+        for x in 0..src.width() {
+            let i = ((y * src.width() + x) * 4) as usize;
+            let a = sdata[i + 3];
+            let (r, g, b) = if a == 0 {
+                (0, 0, 0)
+            } else if a == 255 {
+                (sdata[i], sdata[i + 1], sdata[i + 2])
+            } else {
+                let f = 255.0 / a as f32;
+                (
+                    (sdata[i] as f32 * f).round().clamp(0.0, 255.0) as u8,
+                    (sdata[i + 1] as f32 * f).round().clamp(0.0, 255.0) as u8,
+                    (sdata[i + 2] as f32 * f).round().clamp(0.0, 255.0) as u8,
+                )
+            };
+            unpre.put_pixel(x, y, image::Rgba([r, g, b, a]));
+        }
+    }
+    let resized = image::imageops::resize(&unpre, dst_w, dst_h, image::imageops::FilterType::Lanczos3);
+    let mut out = Pixmap::new(dst_w, dst_h).unwrap();
+    let ddata = out.data_mut();
+    for y in 0..dst_h {
+        for x in 0..dst_w {
+            let p = resized.get_pixel(x, y);
+            let af = p[3] as f32 / 255.0;
+            let i = ((y * dst_w + x) * 4) as usize;
+            ddata[i] = (p[0] as f32 * af).round().clamp(0.0, p[3] as f32) as u8;
+            ddata[i + 1] = (p[1] as f32 * af).round().clamp(0.0, p[3] as f32) as u8;
+            ddata[i + 2] = (p[2] as f32 * af).round().clamp(0.0, p[3] as f32) as u8;
+            ddata[i + 3] = p[3];
+        }
+    }
+    out
+}
+
+fn load_rounded_panel_image(path: &Path, dst_w: u32, dst_h: u32, radius: f32) -> Result<Pixmap, String> {
+    let img = image::open(path).map_err(|e| e.to_string())?.to_rgba8();
+    let resized = image::imageops::resize(&img, dst_w, dst_h, image::imageops::FilterType::Lanczos3);
+    let mut pm = Pixmap::new(dst_w, dst_h).ok_or_else(|| "pixmap alloc failed".to_string())?;
+    let data = pm.data_mut();
+    let (wf, hf) = (dst_w as f32, dst_h as f32);
+    for y in 0..dst_h {
+        for x in 0..dst_w {
+            let hw = wf * 0.5;
+            let hh = hf * 0.5;
+            let px = (x as f32 + 0.5 - hw).abs() - (hw - radius);
+            let py = (y as f32 + 0.5 - hh).abs() - (hh - radius);
+            let d = (px.max(0.0).hypot(py.max(0.0))) + px.max(py).min(0.0) - radius;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.002 {
+                continue;
+            }
+            let p = resized.get_pixel(x, y);
+            let a = (p[3] as f32 / 255.0) * cov;
+            let a_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            let i = ((y * dst_w + x) * 4) as usize;
+            data[i] = (p[0] as f32 * a).round().clamp(0.0, a_u8 as f32) as u8;
+            data[i + 1] = (p[1] as f32 * a).round().clamp(0.0, a_u8 as f32) as u8;
+            data[i + 2] = (p[2] as f32 * a).round().clamp(0.0, a_u8 as f32) as u8;
+            data[i + 3] = a_u8;
+        }
+    }
+    Ok(pm)
+}
+
+/// Generates Screenshot 3 (`1280x720`, 16:9) showcasing WaveController's game channels
+/// automatically mirrored onto Ballista Stream Deck + dials and LCD keys.
+pub fn generate_game_art_screenshot(wc_panel_path: &Path, out_path: &Path) -> Result<(), String> {
+    let steam_art = |appid: &str, hide_title: bool| -> Option<ResolvedGameArt> {
+        let prefs: &[&str] = if hide_title {
+            &["library_header.jpg", "library_header.png", "header.jpg", "library_hero.jpg"]
+        } else {
+            &["library_hero.jpg", "library_hero.png", "library_header.jpg", "header.jpg"]
+        };
+        let p = find_local_steam_art(appid, prefs)?;
+        Some(ResolvedGameArt {
+            path: p,
+            mtime_secs: 0,
+            hide_title_overlay: hide_title,
+        })
+    };
+
+    let art_clair = steam_art("1903340", true);
+    let art_halo = steam_art("2806050", false);
+    let art_prag = steam_art("3357650", false);
+    let art_ow = steam_art("2357570", false);
+
+    let purple = [145, 70, 255, 255];
+    let cyan = [56, 189, 248, 255];
+    let green = [61, 179, 86, 255];
+
+    let d_clair = render_volume_dial_2x(&DialRenderParams {
+        style: DialStyle::Wave,
+        volume_format: VolumeFormat::Percent,
+        title: "Clair Obscur: Expedition 33",
+        subtitle: "Master",
+        icon_ident: "input-gaming-symbolic",
+        volume: 86,
+        muted: false,
+        live_meter: true,
+        peak_l: 0.78,
+        peak_r: 0.72,
+        peak_hold: 0.82,
+        is_adjusting: false,
+        hide_type_badge: false,
+        badge_kind: BadgeKind::Channel,
+        default_badge: "",
+        hardware: None,
+        link_supported: true,
+        is_linked: true,
+        palette: WavePalette::midnight(purple),
+        device_flash: None,
+        game_art: art_clair.as_ref(),
+    });
+    let d_halo = render_volume_dial_2x(&DialRenderParams {
+        style: DialStyle::Wave,
+        volume_format: VolumeFormat::Percent,
+        title: "Halo: Campaign Evolved",
+        subtitle: "Master",
+        icon_ident: "input-gaming-symbolic",
+        volume: 92,
+        muted: false,
+        live_meter: true,
+        peak_l: 0.71,
+        peak_r: 0.67,
+        peak_hold: 0.76,
+        is_adjusting: false,
+        hide_type_badge: false,
+        badge_kind: BadgeKind::Channel,
+        default_badge: "",
+        hardware: None,
+        link_supported: true,
+        is_linked: true,
+        palette: WavePalette::midnight(purple),
+        device_flash: None,
+        game_art: art_halo.as_ref(),
+    });
+    let d_prag = render_volume_dial_2x(&DialRenderParams {
+        style: DialStyle::Dx,
+        volume_format: VolumeFormat::Db,
+        title: "PRAGMATA",
+        subtitle: "Master",
+        icon_ident: "input-gaming-symbolic",
+        volume: 82,
+        muted: false,
+        live_meter: true,
+        peak_l: 0.74,
+        peak_r: 0.70,
+        peak_hold: 0.78,
+        is_adjusting: false,
+        hide_type_badge: false,
+        badge_kind: BadgeKind::Channel,
+        default_badge: "",
+        hardware: None,
+        link_supported: false,
+        is_linked: false,
+        palette: WavePalette::midnight(purple),
+        device_flash: None,
+        game_art: art_prag.as_ref(),
+    });
+    let d_ow = render_volume_dial_2x(&DialRenderParams {
+        style: DialStyle::Wave,
+        volume_format: VolumeFormat::Percent,
+        title: "Overwatch®",
+        subtitle: "Game Mix",
+        icon_ident: "input-gaming-symbolic",
+        volume: 80,
+        muted: false,
+        live_meter: true,
+        peak_l: 0.75,
+        peak_r: 0.69,
+        peak_hold: 0.79,
+        is_adjusting: false,
+        hide_type_badge: false,
+        badge_kind: BadgeKind::Output,
+        default_badge: "",
+        hardware: None,
+        link_supported: false,
+        is_linked: false,
+        palette: WavePalette::midnight(cyan),
+        device_flash: None,
+        game_art: art_ow.as_ref(),
+    });
+
+    let mut canvas = Pixmap::new(1280, 720).unwrap();
+    fill_linear_gradient(
+        &mut canvas,
+        0.0,
+        0.0,
+        1280.0,
+        720.0,
+        0.0,
+        (0.0, 0.0),
+        (1280.0, 720.0),
+        &[
+            (0.0, [22, 16, 36, 255]),
+            (0.50, [14, 15, 21, 255]),
+            (1.0, [12, 18, 26, 255]),
+        ],
+    );
+
+    // Header text
+    draw_text(
+        &mut canvas,
+        "Mirrored Game Channel Artwork",
+        36.0,
+        46.0,
+        28.0,
+        1208.0,
+        true,
+        TextAlign::Left,
+        [244, 246, 255, 255],
+        true,
+    );
+    draw_text(
+        &mut canvas,
+        "Game channels automatically reflect their WaveController game art on dials & keys when enabled",
+        36.0,
+        72.0,
+        15.5,
+        1208.0,
+        false,
+        TextAlign::Left,
+        [172, 178, 198, 255],
+        false,
+    );
+
+    // Left panel: WaveController Mixer game channels
+    fill_rounded_rect(&mut canvas, 32.0, 94.0, 566.0, 372.0, 16.0, [13, 14, 20, 255]);
+    stroke_rounded_rect(&mut canvas, 32.0, 94.0, 566.0, 372.0, 16.0, [68, 56, 98, 220], 1.5);
+    draw_text(
+        &mut canvas,
+        "WAVECONTROLLER MIXER",
+        50.0,
+        120.0,
+        12.5,
+        360.0,
+        true,
+        TextAlign::Left,
+        [182, 142, 255, 255],
+        false,
+    );
+    let wc_panel = load_rounded_panel_image(wc_panel_path, 538, 300, 10.0)?;
+    blit_premultiplied(&mut canvas, &wc_panel, 46, 138);
+
+    // Center sync arrow badge
+    fill_circle(&mut canvas, 626.0, 280.0, 20.0, [145, 70, 255, 45]);
+    fill_circle(&mut canvas, 626.0, 280.0, 15.0, [34, 24, 58, 255]);
+    stroke_rounded_rect(&mut canvas, 611.0, 265.0, 30.0, 30.0, 15.0, [145, 70, 255, 220], 1.5);
+    stroke_line(&mut canvas, 618.5, 280.0, 633.0, 280.0, [244, 246, 255, 255], 2.2);
+    stroke_polyline(
+        &mut canvas,
+        &[(628.0, 274.5), (633.5, 280.0), (628.0, 285.5)],
+        [244, 246, 255, 255],
+        2.2,
+    );
+
+    // Right panel: 2x2 Ballista Stream Deck + Dials
+    fill_rounded_rect(&mut canvas, 654.0, 94.0, 594.0, 372.0, 16.0, [13, 14, 20, 255]);
+    stroke_rounded_rect(&mut canvas, 654.0, 94.0, 594.0, 372.0, 16.0, [52, 62, 86, 220], 1.5);
+    draw_text(
+        &mut canvas,
+        "BALLISTA STREAM DECK + DIALS",
+        674.0,
+        120.0,
+        12.5,
+        420.0,
+        true,
+        TextAlign::Left,
+        [118, 208, 255, 255],
+        false,
+    );
+
+    let dial_slots = [
+        (scale_pixmap(&d_clair, 274, 137), 672, 138),
+        (scale_pixmap(&d_halo, 274, 137), 960, 138),
+        (scale_pixmap(&d_prag, 274, 137), 672, 292),
+        (scale_pixmap(&d_ow, 274, 137), 960, 292),
+    ];
+    for (d, x, y) in &dial_slots {
+        blit_pixmap(&mut canvas, d, *x, *y);
+    }
+
+    // Bottom panel: 4 matching 144x144 Stream Deck LCD Keys
+    fill_rounded_rect(&mut canvas, 32.0, 486.0, 1216.0, 202.0, 16.0, [13, 14, 20, 255]);
+    stroke_rounded_rect(&mut canvas, 32.0, 486.0, 1216.0, 202.0, 16.0, [52, 56, 74, 220], 1.5);
+
+    fill_rounded_rect(&mut canvas, 58.0, 514.0, 86.0, 22.0, 11.0, [42, 28, 72, 255]);
+    stroke_rounded_rect(&mut canvas, 58.0, 514.0, 86.0, 22.0, 11.0, [145, 70, 255, 210], 1.2);
+    draw_text(&mut canvas, "LCD KEYS", 101.0, 529.0, 11.0, 76.0, true, TextAlign::Center, [224, 204, 255, 255], false);
+
+    draw_text(&mut canvas, "Stream Deck Keys Included", 58.0, 568.0, 21.0, 410.0, true, TextAlign::Left, [242, 246, 255, 255], false);
+    draw_text(&mut canvas, "Same game artwork adapts automatically", 58.0, 596.0, 14.0, 410.0, false, TextAlign::Left, [168, 176, 196, 255], false);
+    draw_text(&mut canvas, "for Stream Deck XL, MK.2, Mini & Neo.", 58.0, 617.0, 14.0, 410.0, false, TextAlign::Left, [168, 176, 196, 255], false);
+    draw_text(&mut canvas, "Zero extra setup · mirrors Hide Title Overlay live", 58.0, 652.0, 12.5, 410.0, true, TextAlign::Left, [145, 218, 166, 255], false);
+
+    let keys = [
+        render_fader_key(true, "Clair Obscur: Expedition 33", "Master", "input-gaming-symbolic", 86, false, VolumeFormat::Percent, "toggle", false, purple, art_clair.as_ref()),
+        render_fader_key(true, "Halo: Campaign Evolved", "Master", "input-gaming-symbolic", 92, false, VolumeFormat::Percent, "toggle", false, purple, art_halo.as_ref()),
+        render_fader_key(true, "PRAGMATA", "Personal Mix", "input-gaming-symbolic", 82, false, VolumeFormat::Percent, "toggle", false, green, art_prag.as_ref()),
+        render_fader_key(true, "Overwatch®", "Game Mix", "input-gaming-symbolic", 80, false, VolumeFormat::Percent, "toggle", false, cyan, art_ow.as_ref()),
+    ];
+    for (i, k) in keys.iter().enumerate() {
+        let kx = 504 + (i as i32) * 182;
+        let ky = 515;
+        fill_rounded_rect(&mut canvas, kx as f32 - 3.0, ky as f32 - 3.0, 150.0, 150.0, 18.0, [0, 0, 0, 255]);
+        stroke_rounded_rect(&mut canvas, kx as f32 - 3.0, ky as f32 - 3.0, 150.0, 150.0, 18.0, [58, 62, 80, 255], 1.5);
+        blit_pixmap(&mut canvas, k, kx, ky);
+    }
+
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    canvas.save_png(out_path).map_err(|e| e.to_string())
 }

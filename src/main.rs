@@ -1,4 +1,5 @@
 mod draw;
+mod game_art;
 mod icons;
 mod protocol;
 mod render_dial;
@@ -6,6 +7,7 @@ mod render_keys;
 mod wc_client;
 
 use draw::{parse_hex_rgba, write_png_atomic};
+use game_art::resolve_game_art;
 use icons::BadgeKind;
 use protocol::{
     BridgeActionMeta, BridgeActionStateMeta, BridgeCommand, BridgeConfigRow, BridgeEvent,
@@ -16,9 +18,9 @@ use render_dial::{
     DialVuAnim, HardwareTelemetry, VolumeFormat, WavePalette,
 };
 use render_keys::{
-    effect_metadata, generate_store_assets, render_compact_mode_key, render_effect_dial,
-    render_effect_key, render_fader_key, render_fx_dial, render_fx_key, render_hardware_key,
-    render_monitor_mix_key,
+    effect_metadata, generate_game_art_screenshot, generate_store_assets, render_compact_mode_key,
+    render_effect_dial, render_effect_key, render_fader_key, render_fx_dial, render_fx_key,
+    render_hardware_key, render_monitor_mix_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -150,6 +152,10 @@ impl SlotInstance {
 
     fn live_meter(&self) -> bool {
         self.get_bool("live_meter", true)
+    }
+
+    fn game_art_background(&self) -> bool {
+        self.get_bool("game_art_background", true)
     }
 
     fn hide_type_badge(&self) -> bool {
@@ -474,6 +480,11 @@ impl PluginState {
                 let chs = self.channel_dropdown_entries(&wc, false, None);
                 let cur_ch = inst.configured_channel_id(&wc, false);
                 let sel = chs.iter().position(|(id, _)| id == &cur_ch).unwrap_or(0);
+                let eff_ch_id = chs.get(sel).map(|(id, _)| id.as_str()).unwrap_or(&cur_ch);
+                let is_game_ch = wc
+                    .find_channel(eff_ch_id)
+                    .map(|c| c.is_game_channel())
+                    .unwrap_or(false);
                 let mut r0 = BridgeConfigRow::new(0, "ComboRow", "Audio Channel");
                 r0.options = chs.iter().map(|(_, n)| n.clone()).collect();
                 r0.selected = sel;
@@ -525,6 +536,18 @@ impl PluginState {
                         _ => 0,
                     };
                     rows.push(r5);
+
+                    let mut r6 = BridgeConfigRow::new(6, "SwitchRow", "Game Art Background");
+                    r6.subtitle = "Mirror game banner artwork & title overlay enabled in WaveController".into();
+                    r6.active = inst.game_art_background();
+                    r6.visible = is_game_ch;
+                    rows.push(r6);
+                } else {
+                    let mut r3 = BridgeConfigRow::new(3, "SwitchRow", "Game Art Background");
+                    r3.subtitle = "Mirror game banner artwork & title overlay enabled in WaveController".into();
+                    r3.active = inst.game_art_background();
+                    r3.visible = is_game_ch;
+                    rows.push(r3);
                 }
             }
 
@@ -542,6 +565,11 @@ impl PluginState {
                 let chs = self.channel_dropdown_entries(&wc, false, Some(eff_mx));
                 let cur_ch = inst.configured_channel_id(&wc, false);
                 let ch_sel = chs.iter().position(|(id, _)| id == &cur_ch).unwrap_or(0);
+                let eff_ch_id = chs.get(ch_sel).map(|(id, _)| id.as_str()).unwrap_or(&cur_ch);
+                let is_game_ch = wc
+                    .find_channel(eff_ch_id)
+                    .map(|c| c.is_game_channel())
+                    .unwrap_or(false);
                 let mut r1 = BridgeConfigRow::new(1, "ComboRow", "Audio Channel");
                 r1.subtitle = "Filtered to channels routed into the selected mix".into();
                 r1.options = chs.iter().map(|(_, n)| n.clone()).collect();
@@ -590,6 +618,18 @@ impl PluginState {
                         _ => 0,
                     };
                     rows.push(r6);
+
+                    let mut r7 = BridgeConfigRow::new(7, "SwitchRow", "Game Art Background");
+                    r7.subtitle = "Mirror game banner artwork & title overlay enabled in WaveController".into();
+                    r7.active = inst.game_art_background();
+                    r7.visible = is_game_ch;
+                    rows.push(r7);
+                } else {
+                    let mut r4 = BridgeConfigRow::new(4, "SwitchRow", "Game Art Background");
+                    r4.subtitle = "Mirror game banner artwork & title overlay enabled in WaveController".into();
+                    r4.active = inst.game_art_background();
+                    r4.visible = is_game_ch;
+                    rows.push(r4);
                 }
             }
 
@@ -819,6 +859,7 @@ impl PluginState {
                     if let Some(sel) = cmd.selected.and_then(|i| chs.get(i)) {
                         settings.insert("channel_id".into(), json!(sel.0));
                         settings.insert("channel_name".into(), json!(sel.1));
+                        rebuild_rows = true;
                     }
                 }
                 1 => {
@@ -844,6 +885,11 @@ impl PluginState {
                         settings.insert("live_meter".into(), json!(a));
                     }
                 }
+                3 if !is_dial => {
+                    if let Some(a) = cmd.active {
+                        settings.insert("game_art_background".into(), json!(a));
+                    }
+                }
                 4 if is_dial => {
                     if let Some(a) = cmd.active {
                         settings.insert("hide_type_badge".into(), json!(a));
@@ -856,6 +902,11 @@ impl PluginState {
                         _ => 2,
                     };
                     settings.insert("step_size".into(), json!(step));
+                }
+                6 if is_dial => {
+                    if let Some(a) = cmd.active {
+                        settings.insert("game_art_background".into(), json!(a));
+                    }
                 }
                 _ => {}
             },
@@ -887,6 +938,7 @@ impl PluginState {
                     if let Some(sel) = cmd.selected.and_then(|i| chs.get(i)) {
                         settings.insert("channel_id".into(), json!(sel.0));
                         settings.insert("channel_name".into(), json!(sel.1));
+                        rebuild_rows = true;
                     }
                 }
                 2 => {
@@ -911,6 +963,11 @@ impl PluginState {
                         settings.insert("live_meter".into(), json!(a));
                     }
                 }
+                4 if !is_dial => {
+                    if let Some(a) = cmd.active {
+                        settings.insert("game_art_background".into(), json!(a));
+                    }
+                }
                 5 if is_dial => {
                     if let Some(a) = cmd.active {
                         settings.insert("hide_type_badge".into(), json!(a));
@@ -923,6 +980,11 @@ impl PluginState {
                         _ => 2,
                     };
                     settings.insert("step_size".into(), json!(step));
+                }
+                7 if is_dial => {
+                    if let Some(a) = cmd.active {
+                        settings.insert("game_art_background".into(), json!(a));
+                    }
                 }
                 _ => {}
             },
@@ -1549,13 +1611,18 @@ impl PluginState {
                 let fmt = inst.volume_format();
                 let style = inst.dial_style();
                 let live = inst.live_meter();
+                let game_art = if inst.game_art_background() {
+                    ch.and_then(|c| resolve_game_art(c, wc.enable_game_banners, !is_dial))
+                } else {
+                    None
+                };
 
                 let raw_peak = wc.channel_peak(&ch_id);
                 inst.vu.step(raw_peak, live && wc.connected, muted, now);
                 let animating = is_dial && inst.vu.is_active(now);
 
                 let sig = format!(
-                    "ch|{ch_id}|{title}|{subtitle}|{icon_ident}|{vol}|{muted}|{live}|{style:?}|{fmt:?}|{}|{linked}|{default_badge}|{hw:?}|{:?}|{}|{:.2}|{:.2}|{:.2}|{}",
+                    "ch|{ch_id}|{title}|{subtitle}|{icon_ident}|{vol}|{muted}|{live}|{style:?}|{fmt:?}|{}|{linked}|{default_badge}|{hw:?}|{game_art:?}|{:?}|{}|{:.2}|{:.2}|{:.2}|{}",
                     inst.hide_type_badge(),
                     accent,
                     wc.connected,
@@ -1587,6 +1654,7 @@ impl PluginState {
                         is_linked: linked,
                         palette: pal,
                         device_flash: None,
+                        game_art: game_art.as_ref(),
                     })
                 } else {
                     let is_mic = ch.map(|c| c.is_source()).unwrap_or(false);
@@ -1601,6 +1669,7 @@ impl PluginState {
                         &inst.get_str("key_mode", "toggle"),
                         is_mic,
                         accent,
+                        game_art.as_ref(),
                     )
                 };
                 let state_idx = if !is_dial {
@@ -1634,13 +1703,18 @@ impl PluginState {
                 } else {
                     BadgeKind::Output
                 };
+                let game_art = if inst.game_art_background() {
+                    ch.and_then(|c| resolve_game_art(c, wc.enable_game_banners, !is_dial))
+                } else {
+                    None
+                };
 
                 let raw_peak = wc.submix_peak(&ch_id, &mx_id);
                 inst.vu.step(raw_peak, live && wc.connected && enabled, muted, now);
                 let animating = is_dial && inst.vu.is_active(now);
 
                 let sig = format!(
-                    "sub|{ch_id}|{mx_id}|{title}|{subtitle}|{icon_ident}|{vol}|{muted}|{enabled}|{live}|{style:?}|{fmt:?}|{}|{:?}|{}|{:.2}|{:.2}|{:.2}|{}",
+                    "sub|{ch_id}|{mx_id}|{title}|{subtitle}|{icon_ident}|{vol}|{muted}|{enabled}|{live}|{style:?}|{fmt:?}|{}|{game_art:?}|{:?}|{}|{:.2}|{:.2}|{:.2}|{}",
                     inst.hide_type_badge(),
                     accent,
                     wc.connected,
@@ -1672,6 +1746,7 @@ impl PluginState {
                         is_linked: false,
                         palette: pal,
                         device_flash: None,
+                        game_art: game_art.as_ref(),
                     })
                 } else {
                     let is_mic = ch.map(|c| c.is_source()).unwrap_or(false);
@@ -1686,6 +1761,7 @@ impl PluginState {
                         &inst.get_str("key_mode", "toggle"),
                         is_mic,
                         accent,
+                        game_art.as_ref(),
                     )
                 };
                 let state_idx = if !is_dial {
@@ -1763,6 +1839,7 @@ impl PluginState {
                         is_linked: false,
                         palette: pal,
                         device_flash: flash_msg.as_deref(),
+                        game_art: None,
                     })
                 } else {
                     let dev_sub = mx
@@ -1784,6 +1861,7 @@ impl PluginState {
                         &inst.get_str("key_mode", "toggle"),
                         is_source,
                         accent,
+                        None,
                     )
                 };
                 let state_idx = if !is_dial {
@@ -2023,6 +2101,26 @@ impl PluginState {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--generate-game-art-shot") {
+        let Some(wc_img) = args.get(pos + 1).map(PathBuf::from) else {
+            eprintln!("Usage: --generate-game-art-shot <wc_panel_image> <output_png>");
+            std::process::exit(1);
+        };
+        let out_png = args
+            .get(pos + 2)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("store/screenshots/03-game-art.png"));
+        match generate_game_art_screenshot(&wc_img, &out_png) {
+            Ok(()) => {
+                println!("[Ballista WaveController] Generated game-art screenshot: {}", out_png.display());
+                return;
+            }
+            Err(e) => {
+                eprintln!("[Ballista WaveController] Game-art screenshot failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(pos) = args.iter().position(|a| a == "--generate-assets") {
         let root = args
             .get(pos + 1)
@@ -2347,6 +2445,7 @@ mod tests {
                         is_linked: true,
                         palette: pal,
                         device_flash: None,
+                        game_art: None,
                     });
                     assert_eq!((pm.width(), pm.height()), (200, 100));
                     let png = pixmap_to_png(&pm).expect("dial png");

@@ -30,6 +30,12 @@ pub struct WcChannel {
     pub fx_enabled: bool,
     pub linked: bool,
     pub is_default: bool,
+    pub category: String,
+    pub steam_app_id: String,
+    pub custom_banner_path: String,
+    pub use_sgdb: Option<bool>,
+    pub banner_enabled: Option<bool>,
+    pub hide_title_overlay: bool,
 }
 
 impl WcChannel {
@@ -68,6 +74,48 @@ impl WcChannel {
             || id.contains("wave")
             || icon == "elgato-wave-xlr-symbolic"
             || (self.is_source() && (name.contains("wave") || name.contains("elgato")))
+    }
+
+    pub fn is_game_channel(&self) -> bool {
+        if self.is_source() {
+            return false;
+        }
+        let t = self.ch_type.to_ascii_lowercase();
+        if t == "virtual" || t == "group" {
+            return false;
+        }
+        self.category.eq_ignore_ascii_case("game")
+            || !self.steam_app_id.trim().is_empty()
+            || self.icon.starts_with("steam_icon_")
+            || !self.custom_banner_path.trim().is_empty()
+    }
+
+    pub fn effective_steam_app_id(&self) -> Option<String> {
+        let aid = self.steam_app_id.trim();
+        if !aid.is_empty() && aid.chars().all(|c| c.is_ascii_digit()) {
+            return Some(aid.to_string());
+        }
+        if let Some(rest) = self.icon.strip_prefix("steam_icon_") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
+
+    /// Mirrors WaveController's `ChannelCard._is_banner_enabled()` 1:1.
+    pub fn is_banner_enabled(&self, global_enable_game_banners: bool) -> bool {
+        if !self.is_game_channel() {
+            return false;
+        }
+        if let Some(explicit) = self.banner_enabled {
+            return explicit;
+        }
+        if !self.custom_banner_path.trim().is_empty() {
+            return true;
+        }
+        global_enable_game_banners
     }
 }
 
@@ -192,6 +240,7 @@ pub struct WcState {
     pub channel_fx: HashMap<String, WcChannelFx>,
     pub default_output_channel_id: String,
     pub use_system_theme: bool,
+    pub enable_game_banners: bool,
     pub view_mode: String,
 }
 
@@ -1129,6 +1178,26 @@ fn apply_channels_response(state: &Arc<RwLock<WcState>>, res: &Value) {
                     fx_enabled: c.get("fx_enabled").and_then(|v| v.as_bool()).unwrap_or(true),
                     linked: c.get("linked").and_then(|v| v.as_bool()).unwrap_or(false),
                     is_default: is_def,
+                    category: c
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    steam_app_id: c
+                        .get("steam_app_id")
+                        .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_i64().map(|n| n.to_string())))
+                        .unwrap_or_default(),
+                    custom_banner_path: c
+                        .get("custom_banner_path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    use_sgdb: c.get("use_sgdb").and_then(|v| v.as_bool()),
+                    banner_enabled: c.get("banner_enabled").and_then(|v| v.as_bool()),
+                    hide_title_overlay: c
+                        .get("hide_title_overlay")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                 })
             })
             .collect();
@@ -1384,6 +1453,10 @@ fn load_config_fallback(state: &Arc<RwLock<WcState>>, last_mtime: &mut Option<Sy
         .get("use_system_theme")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    st.enable_game_banners = data
+        .get("enable_game_banners")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let sys_defs_enabled = data
         .get("system_defaults_enabled")
         .and_then(|v| v.as_bool())
@@ -1442,6 +1515,26 @@ fn load_config_fallback(state: &Arc<RwLock<WcState>>, last_mtime: &mut Option<Sy
                         fx_enabled: true,
                         linked,
                         is_default: is_def,
+                        category: c
+                            .get("category")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        steam_app_id: c
+                            .get("steam_app_id")
+                            .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_i64().map(|n| n.to_string())))
+                            .unwrap_or_default(),
+                        custom_banner_path: c
+                            .get("custom_banner_path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        use_sgdb: c.get("use_sgdb").and_then(|v| v.as_bool()),
+                        banner_enabled: c.get("banner_enabled").and_then(|v| v.as_bool()),
+                        hide_title_overlay: c
+                            .get("hide_title_overlay")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
                     })
                 })
                 .collect();

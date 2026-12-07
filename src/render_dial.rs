@@ -3,6 +3,7 @@ use crate::draw::{
     fill_semicircle_top, fit_font_size, lerp_rgba, measure_text_px, stroke_arc, stroke_circle,
     stroke_line, stroke_rounded_rect, TextAlign,
 };
+use crate::game_art::{blit_premultiplied, get_cached_backdrop, BackdropMode, ResolvedGameArt};
 use crate::icons::{draw_badge, draw_resolved_icon, draw_symbolic_icon, BadgeKind, SymIcon};
 use crate::wc_client::StereoPeak;
 use std::time::Instant;
@@ -211,6 +212,7 @@ pub struct DialRenderParams<'a> {
     pub is_linked: bool,
     pub palette: WavePalette,
     pub device_flash: Option<&'a str>,
+    pub game_art: Option<&'a ResolvedGameArt>,
 }
 
 fn draw_lightning_bolt(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, col: [u8; 4]) {
@@ -275,6 +277,46 @@ fn draw_default_pill(pm: &mut Pixmap, x: f32, y: f32, text: &str, s: f32, right_
         false,
     );
     bw
+}
+
+fn draw_mix_overlay_pill(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    text: &str,
+    s: f32,
+    accent: [u8; 4],
+    max_w: f32,
+    right_align: bool,
+) {
+    let font_sz = 9.0 * s;
+    let tw = measure_text_px(text, font_sz, true).min((max_w - 12.0 * s).max(22.0 * s));
+    let bw = (tw + 12.0 * s).min(max_w);
+    let bh = 14.5 * s;
+    let bx = if right_align { x - bw } else { x };
+    fill_rounded_rect(pm, bx, y, bw, bh, 4.5 * s, [12, 13, 20, 210]);
+    stroke_rounded_rect(
+        pm,
+        bx,
+        y,
+        bw,
+        bh,
+        4.5 * s,
+        [accent[0], accent[1], accent[2], 210],
+        1.1 * s,
+    );
+    draw_text(
+        pm,
+        text,
+        bx + bw * 0.5,
+        y + bh * 0.74,
+        font_sz,
+        bw - 6.0 * s,
+        true,
+        TextAlign::Center,
+        [244, 246, 252, 255],
+        false,
+    );
 }
 
 fn draw_link_button(
@@ -350,14 +392,18 @@ fn draw_48v_badge(pm: &mut Pixmap, x1: f32, y1: f32, w: f32, h: f32, s: f32, act
     }
 }
 
-pub fn render_volume_dial(p: &DialRenderParams<'_>) -> Pixmap {
+pub fn render_volume_dial_2x(p: &DialRenderParams<'_>) -> Pixmap {
     match p.style {
-        DialStyle::Wave => render_volume_dial_wave(p),
-        DialStyle::Dx => render_volume_dial_dx(p),
+        DialStyle::Wave => render_volume_dial_wave_2x(p),
+        DialStyle::Dx => render_volume_dial_dx_2x(p),
     }
 }
 
-fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
+pub fn render_volume_dial(p: &DialRenderParams<'_>) -> Pixmap {
+    downsample_2x(&render_volume_dial_2x(p))
+}
+
+fn render_volume_dial_wave_2x(p: &DialRenderParams<'_>) -> Pixmap {
     let s = 2.0f32;
     let w = 200.0 * s;
     let h = 100.0 * s;
@@ -377,6 +423,28 @@ fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
     };
     let border_w = if p.muted { 1.8 * s } else { 1.2 * s };
     fill_rounded_rect(&mut pm, card_x1, card_y1, card_w, card_h, 10.0 * s, pal.card_bg);
+
+    let mut has_game_art = false;
+    let mut hide_title = false;
+    if let Some(art) = p.game_art {
+        let mode = if art.hide_title_overlay {
+            BackdropMode::WaveClean
+        } else {
+            BackdropMode::WaveWithTitle
+        };
+        if let Some(bg) = get_cached_backdrop(
+            art,
+            card_w.round() as u32,
+            card_h.round() as u32,
+            10.0 * s,
+            mode,
+            p.muted,
+        ) {
+            blit_premultiplied(&mut pm, &bg, card_x1.round() as i32, card_y1.round() as i32);
+            has_game_art = true;
+            hide_title = art.hide_title_overlay;
+        }
+    }
     stroke_rounded_rect(&mut pm, card_x1, card_y1, card_w, card_h, 10.0 * s, border_col, border_w);
 
     // 2. Header Row: Icon + Title/Subtitle + Right Badges
@@ -391,32 +459,35 @@ fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
     let icon_cx = icon_x + icon_sz * 0.5;
     let icon_cy = icon_y + icon_sz * 0.5;
 
-    let sym_tint = if pal.is_dark {
+    let sym_tint = if pal.is_dark || has_game_art {
         [244, 246, 252, 255]
     } else {
         [36, 38, 46, 255]
     };
-    if !draw_resolved_icon(
-        &mut pm,
-        p.icon_ident,
-        icon_cx,
-        icon_cy,
-        icon_sz as u32,
-        sym_tint,
-        pal.is_dark,
-    ) {
-        fill_circle(&mut pm, icon_cx, icon_cy, icon_sz * 0.5, [42, 46, 58, 255]);
-        let fallback = if p.hardware.is_some() {
-            SymIcon::Mic
-        } else {
-            SymIcon::VolumeHigh
-        };
-        draw_symbolic_icon(&mut pm, fallback, icon_cx, icon_cy, (15.0 * s) as u32, sym_tint);
+    if !has_game_art {
+        if !draw_resolved_icon(
+            &mut pm,
+            p.icon_ident,
+            icon_cx,
+            icon_cy,
+            icon_sz as u32,
+            sym_tint,
+            pal.is_dark,
+        ) {
+            fill_circle(&mut pm, icon_cx, icon_cy, icon_sz * 0.5, [42, 46, 58, 255]);
+            let fallback = if p.hardware.is_some() {
+                SymIcon::Mic
+            } else {
+                SymIcon::VolumeHigh
+            };
+            draw_symbolic_icon(&mut pm, fallback, icon_cx, icon_cy, (15.0 * s) as u32, sym_tint);
+        }
     }
 
     // Right column badges (48V + Link, Link + Type Badge, or Type Badge)
     let bx2 = (card_x1 + card_w) - 10.0 * s;
     let has_default = !p.default_badge.is_empty();
+    let show_type_badge = !p.hide_type_badge && !has_default && !(has_game_art && hide_title);
     let mut right_reserved = 0.0f32;
 
     if let Some(hw) = p.hardware {
@@ -437,14 +508,14 @@ fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
         draw_link_button(&mut pm, lx1, ly1, lw, lh, s, p.is_linked, pal.accent);
         right_reserved = lw + 8.0 * s;
 
-        if !p.hide_type_badge && !has_default {
+        if show_type_badge {
             let b_sz = 22.0 * s;
             let tbx_cx = lx1 - 6.0 * s - b_sz * 0.5;
             let tby_cy = ly1 + lh * 0.5;
             draw_badge(&mut pm, p.badge_kind, tbx_cx, tby_cy, b_sz as u32);
             right_reserved = (bx2 - (lx1 - 6.0 * s - b_sz)) + 6.0 * s;
         }
-    } else if !p.hide_type_badge && !has_default {
+    } else if show_type_badge {
         let b_sz = 30.0 * s;
         let bcx = bx2 - b_sz * 0.5;
         let bcy = card_y1 + 9.0 * s + b_sz * 0.5;
@@ -453,10 +524,36 @@ fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
     }
 
     // Title, Subtitle, & Default Output/Input Pill
-    let title_x = icon_x + icon_sz + 8.0 * s;
+    let title_x = if has_game_art {
+        card_x1 + 10.0 * s
+    } else {
+        icon_x + icon_sz + 8.0 * s
+    };
     let max_text_w = ((card_x1 + card_w) - 10.0 * s - right_reserved - title_x).max(32.0 * s);
+    let title_col = if has_game_art {
+        [250, 252, 255, 255]
+    } else {
+        pal.text_primary
+    };
+    let sub_base_col = if has_game_art {
+        [216, 222, 234, 255]
+    } else {
+        pal.text_secondary
+    };
 
-    if has_sub {
+    if has_game_art && hide_title {
+        // Poster mode: artwork carries the official game logo; on SubMix tuck a sleek
+        // right-aligned mix pill in the open top-right corner so centered logos stay unobstructed.
+        if has_sub && !p.subtitle.eq_ignore_ascii_case("master") {
+            let pill_txt = p.device_flash.unwrap_or(p.subtitle);
+            let pill_right = if p.link_supported {
+                bx2 - right_reserved
+            } else {
+                bx2
+            };
+            draw_mix_overlay_pill(&mut pm, pill_right, card_y1 + 7.5 * s, pill_txt, s, pal.accent, 88.0 * s, true);
+        }
+    } else if has_sub {
         draw_text(
             &mut pm,
             p.title,
@@ -466,14 +563,14 @@ fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
             max_text_w,
             true,
             TextAlign::Left,
-            pal.text_primary,
-            false,
+            title_col,
+            has_game_art,
         );
         let sub_disp = p.device_flash.unwrap_or(p.subtitle);
         let sub_col = if p.device_flash.is_some() {
             pal.accent
         } else {
-            pal.text_secondary
+            sub_base_col
         };
         draw_text(
             &mut pm,
@@ -485,7 +582,7 @@ fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
             p.device_flash.is_some(),
             TextAlign::Left,
             sub_col,
-            false,
+            has_game_art,
         );
         if has_default && !p.hide_type_badge {
             draw_default_pill(&mut pm, title_x, card_y1 + 41.5 * s, p.default_badge, s, false);
@@ -500,8 +597,8 @@ fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
             max_text_w,
             true,
             TextAlign::Left,
-            pal.text_primary,
-            false,
+            title_col,
+            has_game_art,
         );
         if has_default && !p.hide_type_badge {
             draw_default_pill(&mut pm, title_x, card_y1 + 38.0 * s, p.default_badge, s, false);
@@ -513,6 +610,8 @@ fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
     let spk_cx = card_x1 + 16.0 * s;
     let spk_col = if p.muted {
         [239, 68, 68, 255]
+    } else if has_game_art {
+        [236, 240, 248, 255]
     } else {
         pal.text_secondary
     };
@@ -522,6 +621,8 @@ fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
     let vol_text = format_volume(p.volume, p.muted, p.volume_format);
     let vol_col = if p.muted {
         [239, 68, 68, 255]
+    } else if has_game_art {
+        [252, 253, 255, 255]
     } else {
         pal.text_primary
     };
@@ -540,7 +641,7 @@ fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
         true,
         TextAlign::Right,
         vol_col,
-        false,
+        has_game_art,
     );
     let readout_w = measure_text_px(&vol_text, vol_font_sz, true).min(62.0 * s);
 
@@ -612,10 +713,10 @@ fn render_volume_dial_wave(p: &DialRenderParams<'_>) -> Pixmap {
     fill_circle(&mut pm, vol_x, slider_y, thumb_r, knob_col);
     stroke_circle(&mut pm, vol_x, slider_y, thumb_r, pal.knob_border, 1.2 * s);
 
-    downsample_2x(&pm)
+    pm
 }
 
-fn render_volume_dial_dx(p: &DialRenderParams<'_>) -> Pixmap {
+fn render_volume_dial_dx_2x(p: &DialRenderParams<'_>) -> Pixmap {
     let s = 2.0f32;
     let w = 200.0 * s;
     let h = 100.0 * s;
@@ -624,35 +725,50 @@ fn render_volume_dial_dx(p: &DialRenderParams<'_>) -> Pixmap {
 
     // 1. Card container
     fill_rounded_rect(&mut pm, 0.0, 0.0, w, h, 0.0, pal.bg_outer);
-    fill_rounded_rect(
-        &mut pm,
-        1.0 * s,
-        1.0 * s,
-        w - 2.0 * s,
-        h - 2.0 * s,
-        10.0 * s,
-        pal.card_bg,
-    );
-    if p.muted {
-        fill_rounded_rect(
-            &mut pm,
-            1.0 * s,
-            1.0 * s,
-            w - 2.0 * s,
-            h - 2.0 * s,
+    let card_x1 = 1.0 * s;
+    let card_y1 = 1.0 * s;
+    let card_w = w - 2.0 * s;
+    let card_h = h - 2.0 * s;
+    fill_rounded_rect(&mut pm, card_x1, card_y1, card_w, card_h, 10.0 * s, pal.card_bg);
+
+    let mut has_game_art = false;
+    let mut hide_title = false;
+    if let Some(art) = p.game_art {
+        let mode = if art.hide_title_overlay {
+            BackdropMode::DxClean
+        } else {
+            BackdropMode::DxWithTitle
+        };
+        if let Some(bg) = get_cached_backdrop(
+            art,
+            card_w.round() as u32,
+            card_h.round() as u32,
             10.0 * s,
-            [239, 68, 68, 42],
-        );
+            mode,
+            p.muted,
+        ) {
+            blit_premultiplied(&mut pm, &bg, card_x1.round() as i32, card_y1.round() as i32);
+            has_game_art = true;
+            hide_title = art.hide_title_overlay;
+        }
     }
+    if p.muted && !has_game_art {
+        fill_rounded_rect(&mut pm, card_x1, card_y1, card_w, card_h, 10.0 * s, [239, 68, 68, 42]);
+    }
+    let dx_border_col = if p.muted {
+        [239, 68, 68, 235]
+    } else {
+        pal.card_border
+    };
     stroke_rounded_rect(
         &mut pm,
-        1.0 * s,
-        1.0 * s,
-        w - 2.0 * s,
-        h - 2.0 * s,
+        card_x1,
+        card_y1,
+        card_w,
+        card_h,
         10.0 * s,
-        pal.card_border,
-        1.2 * s,
+        dx_border_col,
+        if p.muted { 1.8 * s } else { 1.2 * s },
     );
 
     // 2. 9-Tick Radial Scale & Recessed Arc Track
@@ -673,7 +789,9 @@ fn render_volume_dial_dx(p: &DialRenderParams<'_>) -> Pixmap {
                 54.0 * s,
                 63.0 * s,
                 2.0 * s,
-                if pal.is_dark {
+                if has_game_art {
+                    [224, 228, 238, 240]
+                } else if pal.is_dark {
                     [150, 154, 165, 255]
                 } else {
                     [120, 124, 135, 255]
@@ -684,7 +802,9 @@ fn render_volume_dial_dx(p: &DialRenderParams<'_>) -> Pixmap {
                 56.0 * s,
                 61.0 * s,
                 1.4 * s,
-                if pal.is_dark {
+                if has_game_art {
+                    [172, 178, 190, 215]
+                } else if pal.is_dark {
                     [100, 104, 115, 255]
                 } else {
                     [170, 174, 185, 255]
@@ -741,9 +861,9 @@ fn render_volume_dial_dx(p: &DialRenderParams<'_>) -> Pixmap {
         right_bound = 135.0 * s;
     } else {
         let v_sz = if p.volume_format == VolumeFormat::Db && !p.muted { 14.5 * s } else { 19.0 * s };
-        draw_text(&mut pm, &vol_text, 164.0 * s, 86.0 * s, v_sz, 68.0 * s, true, TextAlign::Center, vol_col, false);
+        draw_text(&mut pm, &vol_text, 164.0 * s, 86.0 * s, v_sz, 68.0 * s, true, TextAlign::Center, vol_col, has_game_art);
 
-        if !p.hide_type_badge {
+        if !p.hide_type_badge && !(has_game_art && hide_title) {
             if has_default {
                 let bw = draw_default_pill(&mut pm, 190.0 * s, 9.0 * s, p.default_badge, s, true);
                 right_bound = 186.0 * s - bw;
@@ -763,27 +883,35 @@ fn render_volume_dial_dx(p: &DialRenderParams<'_>) -> Pixmap {
     let icon_cx = 12.0 * s + icon_sz * 0.5;
     let icon_cy = if has_sub { 19.0 * s } else { 17.0 * s };
     let sym_tint = [244, 246, 252, 255];
-    if !draw_resolved_icon(
-        &mut pm,
-        p.icon_ident,
-        icon_cx,
-        icon_cy,
-        icon_sz as u32,
-        sym_tint,
-        pal.is_dark,
-    ) {
-        draw_speaker_icon(&mut pm, icon_cx, icon_cy, s * 0.85, p.muted, [110, 130, 150, 255]);
+    if !has_game_art {
+        if !draw_resolved_icon(
+            &mut pm,
+            p.icon_ident,
+            icon_cx,
+            icon_cy,
+            icon_sz as u32,
+            sym_tint,
+            pal.is_dark,
+        ) {
+            draw_speaker_icon(&mut pm, icon_cx, icon_cy, s * 0.85, p.muted, [110, 130, 150, 255]);
+        }
     }
 
-    let left_bound = 44.0 * s;
+    let left_bound = if has_game_art { 11.0 * s } else { 44.0 * s };
     let max_title_w = (right_bound - left_bound - 4.0 * s).max(28.0 * s);
     let title_sz = fit_font_size(p.title, 14.0 * s, 10.0 * s, max_title_w, true);
-    if has_sub {
-        draw_text(&mut pm, p.title, left_bound, 21.0 * s, title_sz, max_title_w, true, TextAlign::Left, [224, 226, 234, 255], false);
+    if has_game_art && hide_title {
+        if has_sub && !p.subtitle.eq_ignore_ascii_case("master") {
+            let pill_txt = p.device_flash.unwrap_or(p.subtitle);
+            draw_mix_overlay_pill(&mut pm, 190.0 * s, 8.0 * s, pill_txt, s, pal.accent, 88.0 * s, true);
+        }
+    } else if has_sub {
+        draw_text(&mut pm, p.title, left_bound, 21.0 * s, title_sz, max_title_w, true, TextAlign::Left, [246, 248, 255, 255], has_game_art);
         let sub_disp = p.device_flash.unwrap_or(p.subtitle);
-        draw_text(&mut pm, sub_disp, left_bound, 34.5 * s, 10.5 * s, max_title_w, false, TextAlign::Left, pal.text_secondary, false);
+        let sub_col = if has_game_art { [216, 222, 234, 255] } else { pal.text_secondary };
+        draw_text(&mut pm, sub_disp, left_bound, 34.5 * s, 10.5 * s, max_title_w, false, TextAlign::Left, sub_col, has_game_art);
     } else {
-        draw_text(&mut pm, p.title, left_bound, 21.5 * s, title_sz, max_title_w, true, TextAlign::Left, [224, 226, 234, 255], false);
+        draw_text(&mut pm, p.title, left_bound, 21.5 * s, title_sz, max_title_w, true, TextAlign::Left, [246, 248, 255, 255], has_game_art);
     }
 
     // 5. Inner Knob Core (Midnight Studio Slate semicircle)
@@ -874,11 +1002,11 @@ fn render_volume_dial_dx(p: &DialRenderParams<'_>) -> Pixmap {
         );
     }
 
-    downsample_2x(&pm)
+    pm
 }
 
-/// Renders a 200x100 Stream Deck + dial card for Wave Hardware Monitor Mix (Mic <-> PC).
-pub fn render_monitor_mix_dial(
+/// Renders a 400x200 HiDPI (2x) dial card for Wave Hardware Monitor Mix (Mic <-> PC).
+pub fn render_monitor_mix_dial_2x(
     connected: bool,
     hw_online: bool,
     mix_pct: i32,
@@ -934,7 +1062,17 @@ pub fn render_monitor_mix_dial(
     fill_circle(&mut pm, thumb_x, y, 6.5 * s, pal.knob_body);
     stroke_circle(&mut pm, thumb_x, y, 6.5 * s, pal.knob_border, 1.3 * s);
 
-    downsample_2x(&pm)
+    pm
+}
+
+/// Renders a 200x100 Stream Deck + dial card for Wave Hardware Monitor Mix (Mic <-> PC).
+pub fn render_monitor_mix_dial(
+    connected: bool,
+    hw_online: bool,
+    mix_pct: i32,
+    pal: WavePalette,
+) -> Pixmap {
+    downsample_2x(&render_monitor_mix_dial_2x(connected, hw_online, mix_pct, pal))
 }
 
 /// Renders a 200x100 Stream Deck + card for Wave Hardware toggles (48V / Clipguard / Low-Cut / Low-Z).
