@@ -1,0 +1,96 @@
+{
+  "id": "com_oparada_BallistaWaveController",
+  "name": "WaveController",
+  "version": "1.0.0",
+  "author": "oparada1988",
+  "license": "GPL-3.0-or-later",
+  "runtime": "ballista",
+  "min_ballista_version": "0.1.0",
+  "repository": "https://github.com/oparada1988/Ballista-WaveController",
+  "entrypoint": {
+    "linux-x86_64": "bin/linux-x86_64/ballista-wavecontroller",
+    "linux-aarch64": "bin/linux-aarch64/ballista-wavecontroller"
+  },
+  "icon": "assets/icon.png",
+  "thumbnail": "assets/thumbnail.png",
+  "short_description": "Official native Rust WaveController audio mixer with 30 FPS stereo VU meters, Wave & DX dial styles, DSP FX toggles, and Elgato Wave hardware controls.",
+  "description": "The official native Rust WaveController control suite for Ballista — communicating directly with WaveController's Unix IPC socket at 30 FPS with zero Python bridge overhead.\n\nFeatures Wave and DX Stream Deck + dial cards with critically damped stereo VU meters, strict zero-bleed canonical routing, live Ballista & mix accent color synchronization, stacked 48V phantom power and volume-link touch controls, output device cycling, 2-state LCD keys for Stream Deck XL/MK2/Mini/Neo, real-time DSP FX rack and per-effect toggles (HPF, AI Denoise, Gate, EQ, Compressor, De-Esser, Limiter, and LV2 plugins), Wave hardware monitor mix and toggles, and Compact Mode switching.",
+  "tags": [
+    "Audio",
+    "WaveController",
+    "PipeWire",
+    "Elgato Wave",
+    "VU Meter",
+    "Native Rust"
+  ],
+  "surfaces": [
+    "keys",
+    "dials",
+    "touchscreen"
+  ],
+  "actions": [
+    {
+      "id": "com_oparada_BallistaWaveController::ChannelMaster",
+      "name": "Channel",
+      "description": "Master channel volume fader, mute/PTM/PTT, 30 FPS stereo VU meter, 48V phantom power, and volume-link toggle",
+      "icon": "audio-input-microphone-symbolic",
+      "surfaces": ["keys", "dials", "touchscreen"],
+      "states": ["Unmuted", "Muted"]
+    },
+    {
+      "id": "com_oparada_BallistaWaveController::SubMix",
+      "name": "Sub-Mix",
+      "description": "Independent channel send fader and mute control inside a specific mix bus (1:1 with WaveController matrix cells)",
+      "icon": "preferences-other-symbolic",
+      "surfaces": ["keys", "dials", "touchscreen"],
+      "states": ["Unmuted", "Muted"]
+    },
+    {
+      "id": "com_oparada_BallistaWaveController::MixMaster",
+      "name": "Master Mix",
+      "description": "Mix bus master output volume, mute, stereo VU meter, and physical output device selector/cycler",
+      "icon": "audio-headphones-symbolic",
+      "surfaces": ["keys", "dials", "touchscreen"],
+      "states": ["Unmuted", "Muted"]
+    },
+    {
+      "id": "com_oparada_BallistaWaveController::ChannelFXToggle",
+      "name": "Toggle FX",
+      "description": "Enable or bypass the real-time DSP & LV2 effects rack for a microphone or input channel",
+      "icon": "assets/wave-fx-symbolic.svg",
+      "surfaces": ["keys", "dials", "touchscreen"],
+      "states": ["Bypass", "FX On"]
+    },
+    {
+      "id": "com_oparada_BallistaWaveController::ChannelEffectToggle",
+      "name": "Effect Toggle",
+      "description": "Toggle an individual DSP processor (HPF, AI Denoise, Gate, EQ, Compressor, De-Esser, Limiter) or LV2 plugin with Studio Badge or Technical Glyph styles",
+      "icon": "assets/wave-effect-symbolic.svg",
+      "surfaces": ["keys", "dials", "touchscreen"],
+      "states": ["Bypass", "On"]
+    },
+    {
+      "id": "com_oparada_BallistaWaveController::MonitorMix",
+      "name": "Monitor Mix",
+      "description": "Adjust Elgato Wave hardware Mic ↔ PC zero-latency headphone monitor mix balance",
+      "icon": "audio-card-symbolic",
+      "surfaces": ["keys", "dials", "touchscreen"]
+    },
+    {
+      "id": "com_oparada_BallistaWaveController::HardwareControl",
+      "name": "Wave Hardware",
+      "description": "Toggle or cycle Elgato Wave hardware controls: 48V Phantom Power, Clipguard, Low-Cut Filter, or Low-Impedance Mode",
+      "icon": "assets/elgato-wave-xlr-symbolic.svg",
+      "surfaces": ["keys", "dials", "touchscreen"],
+      "states": ["Off", "Active"]
+    },
+    {
+      "id": "com_oparada_BallistaWaveController::CompactModeToggle",
+      "name": "Compact Mode",
+      "description": "Switch WaveController between Full Mixer and Compact Mode",
+      "icon": "view-dual-symbolic",
+      "surfaces": ["keys"],
+      "states": ["Full", "Compact"]
+    }
+  ]
+}
