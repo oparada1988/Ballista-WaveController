@@ -1,7 +1,7 @@
 use crate::draw::{
-    blend_rgb, downsample_2x, draw_active_accent_wash, draw_text, fill_circle, fill_linear_gradient,
-    fill_rect_masked, fill_rounded_rect, fit_font_size, lerp_rgba, measure_text_px,
-    rounded_rect_path, stroke_arc, stroke_circle, stroke_line, stroke_polyline,
+    blend_rgb, clear_circle, downsample_2x, draw_active_accent_wash, draw_text, fill_circle,
+    fill_linear_gradient, fill_rect_masked, fill_rounded_rect, fit_font_size, lerp_rgba,
+    measure_text_px, rounded_rect_path, stroke_arc, stroke_circle, stroke_line, stroke_polyline,
     stroke_rounded_rect, TextAlign,
 };
 use crate::game_art::{
@@ -289,16 +289,14 @@ fn vu_gradient_rgba(frac: f32) -> [u8; 4] {
 }
 
 /// Renders either the Top (`+`) or Bottom (`-`) 144×144 LCD key of an auto-stitched `1×2`
-/// vertical volume slider + live VU meter (2× supersampled), matching Ballista Core Volume
-/// Control's minimalist fader aesthetic with optional full-height portrait Game Art.
+/// vertical volume slider + live VU meter (2× supersampled) onto a **transparent RGBA canvas**
+/// so custom Stream Deck page wallpapers shine cleanly underneath (unless Game Art is active).
 pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
     let s = 2.0f32;
     let w = 144.0 * s;
     let h = 144.0 * s;
+    // Start strictly transparent (0, 0, 0, 0) so custom page wallpapers shine through
     let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
-
-    // Pure #000000 matte backdrop (matching Ballista Core Volume Control 1x2 slider)
-    fill_rounded_rect(&mut pm, 0.0, 0.0, w, h, 0.0, [0, 0, 0, 255]);
 
     let bezel_gap = h * 0.13;
     let vh = 2.0 * h + bezel_gap;
@@ -320,8 +318,9 @@ pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
         }
     }
 
+    // Translucent crimson mute tint over transparent so custom deck wallpaper remains visible
     if !has_game_art && p.connected && p.muted {
-        fill_rounded_rect(&mut pm, 0.0, 0.0, w, h, 0.0, [239, 68, 68, 41]);
+        fill_rounded_rect(&mut pm, 0.0, 0.0, w, h, 0.0, [239, 68, 68, 52]);
     }
 
     let active_rgb = if !p.connected {
@@ -372,16 +371,21 @@ pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
     let local_bot_y = bot_y - y_shift;
     let local_thumb_y = thumb_y - y_shift;
 
+    // Draw the pill track, VU fill, and hollow thumb on an isolated transparent layer so
+    // BlendMode::Clear punches a true transparent cutout inside the circular thumb ring
+    // without erasing the underlying muted tint or Game Art backdrop.
+    let mut slider_layer = Pixmap::new(w as u32, h as u32).unwrap();
+
     // Subtle dark pill interior when composited over Game Art so the fader & VU stay crisp
     if has_game_art {
         fill_rounded_rect(
-            &mut pm,
+            &mut slider_layer,
             track_x,
             local_top_y,
             track_w,
             track_len,
             track_r,
-            [8, 10, 16, 185],
+            [8, 10, 16, 175],
         );
     }
 
@@ -405,7 +409,7 @@ pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
 
                 if p.muted {
                     fill_rect_masked(
-                        &mut pm,
+                        &mut slider_layer,
                         track_x,
                         local_thumb_y,
                         track_w,
@@ -416,12 +420,12 @@ pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
                 } else if p.live_meter {
                     // Subtle guide fill up to thumb
                     fill_rect_masked(
-                        &mut pm,
+                        &mut slider_layer,
                         track_x,
                         local_thumb_y,
                         track_w,
                         fill_h,
-                        [255, 255, 255, 56],
+                        [255, 255, 255, 62],
                         mask_ref,
                     );
 
@@ -436,7 +440,7 @@ pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
                             let col = vu_gradient_rgba(frac);
                             let sy = local_bot_y - (i as f32 + 1.0) * sh;
                             fill_rect_masked(
-                                &mut pm,
+                                &mut slider_layer,
                                 track_x,
                                 sy,
                                 track_w,
@@ -451,7 +455,7 @@ pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
                     if p.peak_hold > 0.03 {
                         let hy = local_bot_y - track_len * p.peak_hold.clamp(0.0, 1.0).min(vol_frac);
                         fill_rect_masked(
-                            &mut pm,
+                            &mut slider_layer,
                             track_x,
                             hy - 1.5 * s,
                             track_w,
@@ -463,7 +467,7 @@ pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
                 } else {
                     // Solid fill in Slider Color (auto Mix/Ballista accent or custom color)
                     fill_rect_masked(
-                        &mut pm,
+                        &mut slider_layer,
                         track_x,
                         local_thumb_y,
                         track_w,
@@ -476,7 +480,7 @@ pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
         }
     }
 
-    // 2. Hollow pill outline (sleek Core Volume Control silhouette)
+    // 2. Hollow pill outline (sleek minimalist silhouette)
     let outline_alpha = if !p.connected {
         165
     } else if p.muted {
@@ -485,7 +489,7 @@ pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
         235
     };
     stroke_rounded_rect(
-        &mut pm,
+        &mut slider_layer,
         track_x,
         local_top_y,
         track_w,
@@ -495,14 +499,12 @@ pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
         (w * 0.032).max(1.8 * s),
     );
 
-    // 3. Circular hollow-ring fader thumb with clean dark inner cutout
-    let cutout_col = if has_game_art {
-        [10, 12, 18, 255]
-    } else {
-        [0, 0, 0, 255]
-    };
-    fill_circle(&mut pm, cx, local_thumb_y, thumb_r + stroke_w * 0.5, cutout_col);
-    stroke_circle(&mut pm, cx, local_thumb_y, thumb_r, active_rgb, stroke_w);
+    // 3. Circular hollow-ring fader thumb with true transparent interior cutout
+    clear_circle(&mut slider_layer, cx, local_thumb_y, thumb_r + stroke_w * 0.5);
+    stroke_circle(&mut slider_layer, cx, local_thumb_y, thumb_r, active_rgb, stroke_w);
+
+    // Composite slider graphics cleanly onto the transparent / Game Art key canvas
+    blit_premultiplied(&mut pm, &slider_layer, 0, 0);
 
     // 4. Optional micro-labels (or Offline indicator)
     if !p.connected {
@@ -1955,9 +1957,16 @@ pub fn generate_vertical_slider_preview(out_path: &Path) -> Result<(), String> {
         let bot_pm = render_vertical_slider_key(bot_p);
 
         for (pm_key, ky) in [(&top_pm, top_y), (&bot_pm, bot_y)] {
-            fill_rounded_rect(&mut canvas, kx as f32 - 4.0, ky as f32 - 4.0, 152.0, 152.0, 16.0, [0, 0, 0, 255]);
+            // Simulate a custom Stream Deck grid page wallpaper behind each transparent key
+            fill_rounded_rect(&mut canvas, kx as f32 - 4.0, ky as f32 - 4.0, 152.0, 152.0, 16.0, [14, 15, 22, 255]);
+            for g in 1..6 {
+                let gx = kx as f32 + g as f32 * 24.0;
+                let gy = ky as f32 + g as f32 * 24.0;
+                stroke_line(&mut canvas, gx, ky as f32 + 4.0, gx, ky as f32 + 140.0, [58, 64, 82, 130], 2.0);
+                stroke_line(&mut canvas, kx as f32 + 4.0, gy, kx as f32 + 140.0, gy, [58, 64, 82, 130], 2.0);
+            }
             stroke_rounded_rect(&mut canvas, kx as f32 - 4.0, ky as f32 - 4.0, 152.0, 152.0, 16.0, [64, 70, 92, 230], 1.5);
-            blit_pixmap(&mut canvas, pm_key, kx, ky);
+            blit_premultiplied(&mut canvas, pm_key, kx, ky);
         }
 
         draw_text(

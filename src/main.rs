@@ -3885,6 +3885,13 @@ mod tests {
             assert_eq!((pm.width(), pm.height()), (144, 144));
             let png = pixmap_to_png(&pm).expect("slider png");
             assert!(png.len() > 300 && png.len() < 30_000, "png={}B", png.len());
+            // Without Game Art and when unmuted, corners must remain strictly transparent (alpha == 0)
+            // so custom Stream Deck page wallpapers shine cleanly underneath all 3 slider actions.
+            if !muted {
+                let d = pm.data();
+                assert_eq!(d[3], 0, "top-left corner must be transparent");
+                assert_eq!(d[(143 * 144 + 143) * 4 + 3], 0, "bottom-right corner must be transparent");
+            }
         }
     }
 }

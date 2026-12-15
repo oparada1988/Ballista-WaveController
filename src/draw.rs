@@ -221,6 +221,21 @@ pub fn fill_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
     pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 }
 
+/// Punches a pure transparent (`alpha == 0`) anti-aliased circle using `BlendMode::Clear`.
+pub fn clear_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32) {
+    if r <= 0.1 {
+        return;
+    }
+    let Some(path) = PathBuilder::from_circle(cx, cy, r) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(Color::TRANSPARENT);
+    paint.blend_mode = tiny_skia::BlendMode::Clear;
+    paint.anti_alias = true;
+    pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+}
+
 pub fn stroke_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: [u8; 4], stroke_w: f32) {
     if r <= 0.1 {
         return;
