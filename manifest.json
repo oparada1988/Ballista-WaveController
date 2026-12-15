@@ -1,7 +1,7 @@
 {
   "id": "com_oparada_BallistaWaveController",
   "name": "WaveController",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "author": "oparada1988",
   "license": "GPL-3.0-or-later",
   "runtime": "ballista",
@@ -14,7 +14,7 @@
   "icon": "assets/icon.png",
   "thumbnail": "assets/thumbnail.png",
   "short_description": "Official native Rust WaveController audio mixer with 30 FPS stereo VU meters, Wave & DX dial styles, DSP FX toggles, and Elgato Wave hardware controls.",
-  "description": "The official native Rust WaveController control suite for Ballista — communicating directly with WaveController's Unix IPC socket at 30 FPS with zero Python bridge overhead.\n\nFeatures Wave and DX Stream Deck + dial cards with critically damped stereo VU meters, strict zero-bleed canonical routing, live Ballista & mix accent color synchronization, stacked 48V phantom power and volume-link touch controls, output device cycling, 2-state LCD keys for Stream Deck XL/MK2/Mini/Neo, real-time DSP FX rack and per-effect toggles (HPF, AI Denoise, Gate, EQ, Compressor, De-Esser, Limiter, and LV2 plugins), Wave hardware monitor mix and toggles, and Compact Mode switching.",
+  "description": "The official native Rust WaveController control suite for Ballista — communicating directly with WaveController's Unix IPC socket at 30 FPS with zero Python bridge overhead.\n\nFeatures Wave and DX Stream Deck + dial cards with critically damped stereo VU meters, self-aware automatic 1×2 vertical key sliders with live 30 FPS VU meters, Hold-to-Repeat / Long-Press Mute, and stitched portrait game artwork across Stream Deck XL/MK2/Mini/Neo, strict zero-bleed canonical routing, live Ballista & mix accent color synchronization, stacked 48V phantom power and volume-link touch controls, output device cycling, real-time DSP FX rack and per-effect toggles (HPF, AI Denoise, Gate, EQ, Compressor, De-Esser, Limiter, and LV2 plugins), Wave hardware monitor mix and toggles, and Compact Mode switching.",
   "tags": [
     "Audio",
     "WaveController",
@@ -32,7 +32,7 @@
     {
       "id": "com_oparada_BallistaWaveController::ChannelMaster",
       "name": "Channel",
-      "description": "Master channel volume fader, mute/PTM/PTT, 30 FPS stereo VU meter, 48V phantom power, and volume-link toggle",
+      "description": "Master channel volume fader, self-aware 1×2 vertical key slider + live VU, mute/PTM/PTT, 30 FPS stereo VU meter, 48V phantom power, and volume-link toggle",
       "icon": "audio-input-microphone-symbolic",
       "surfaces": ["keys", "dials", "touchscreen"],
       "states": ["Unmuted", "Muted"]
@@ -40,7 +40,7 @@
     {
       "id": "com_oparada_BallistaWaveController::SubMix",
       "name": "Sub-Mix",
-      "description": "Independent channel send fader and mute control inside a specific mix bus (1:1 with WaveController matrix cells)",
+      "description": "Independent channel send fader, self-aware 1×2 vertical key slider + zero-bleed live VU, and mute control inside a specific mix bus (1:1 with WaveController matrix cells)",
       "icon": "preferences-other-symbolic",
       "surfaces": ["keys", "dials", "touchscreen"],
       "states": ["Unmuted", "Muted"]
@@ -48,7 +48,7 @@
     {
       "id": "com_oparada_BallistaWaveController::MixMaster",
       "name": "Master Mix",
-      "description": "Mix bus master output volume, mute, stereo VU meter, and physical output device selector/cycler",
+      "description": "Mix bus master output volume, self-aware 1×2 vertical key slider + live VU, mute, stereo VU meter, and physical output device selector/cycler",
       "icon": "audio-headphones-symbolic",
       "surfaces": ["keys", "dials", "touchscreen"],
       "states": ["Unmuted", "Muted"]

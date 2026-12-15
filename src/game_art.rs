@@ -21,6 +21,7 @@ pub enum BackdropMode {
     DxWithTitle,
     KeyClean,
     KeyWithTitle,
+    SliderVertical,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -154,6 +155,43 @@ pub fn find_local_steam_art(steam_app_id: &str, preferred_names: &[&str]) -> Opt
         }
     }
     None
+}
+
+/// Resolves portrait-first local game artwork for a stitched `1×2` vertical volume slider.
+/// Prioritizes Steam portrait covers (`library_600x900` / `library_capsule`) so tall `1:2.13`
+/// faders display crisp full-bleed cover art, falling back cleanly to headers/heroes/SGDB/custom.
+pub fn resolve_game_art_vertical_slider(
+    ch: &WcChannel,
+    global_enable_game_banners: bool,
+) -> Option<ResolvedGameArt> {
+    if !ch.is_banner_enabled(global_enable_game_banners) {
+        return None;
+    }
+
+    let hide_title = ch.hide_title_overlay;
+    let steam_aid = ch.effective_steam_app_id();
+
+    // 1. Prefer vertical Steam portrait cover art (600x900 / capsule) for tall 1x2 sliders
+    if let Some(ref aid) = steam_aid {
+        let portrait_prefs: &[&str] = &[
+            "library_600x900_2x.jpg",
+            "library_600x900_2x.png",
+            "library_600x900.jpg",
+            "library_600x900.png",
+            "library_capsule.jpg",
+            "library_capsule.png",
+        ];
+        if let Some(p) = find_local_steam_art(aid, portrait_prefs) {
+            return Some(ResolvedGameArt {
+                mtime_secs: file_mtime_secs(&p),
+                path: p,
+                hide_title_overlay: hide_title,
+            });
+        }
+    }
+
+    // 2. Fallback to standard game art resolution (custom banner, SGDB, Steam header/hero)
+    resolve_game_art(ch, global_enable_game_banners, true)
 }
 
 /// Resolves the best local game artwork for a channel, mirroring WaveController's
@@ -464,6 +502,15 @@ fn build_backdrop(
                 BackdropMode::KeyWithTitle => {
                     // Poster art fading into dark lower half for title + volume
                     (0.14 + smoothstep(0.44, 0.82, ny) * 0.80).min(0.92)
+                }
+                BackdropMode::SliderVertical => {
+                    // Tall 1x2 vertical slider scrim: keep cover artwork vibrant along flanks while
+                    // darkening a soft vertical center pocket behind the pill fader + label bands.
+                    let dx_center = (nx - 0.5).abs();
+                    let center_pocket = (1.0 - smoothstep(0.12, 0.44, dx_center)) * 0.62;
+                    let top_band = (1.0 - smoothstep(0.0, 0.14, ny)) * 0.54;
+                    let bot_band = smoothstep(0.86, 1.0, ny) * 0.58;
+                    (0.26 + center_pocket).max(top_band).max(bot_band).min(0.84)
                 }
             };
 

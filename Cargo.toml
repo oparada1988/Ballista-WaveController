@@ -1,6 +1,6 @@
 [package]
 name = "ballista-wavecontroller"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2024"
 description = "Official native Rust WaveController audio mixer, sub-mix, DSP effects, and Elgato Wave hardware control suite for Ballista"
 authors = ["oparada1988"]

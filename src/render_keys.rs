@@ -1,6 +1,7 @@
 use crate::draw::{
     blend_rgb, downsample_2x, draw_active_accent_wash, draw_text, fill_circle, fill_linear_gradient,
-    fill_rounded_rect, fit_font_size, measure_text_px, stroke_arc, stroke_line, stroke_polyline,
+    fill_rect_masked, fill_rounded_rect, fit_font_size, lerp_rgba, measure_text_px,
+    rounded_rect_path, stroke_arc, stroke_circle, stroke_line, stroke_polyline,
     stroke_rounded_rect, TextAlign,
 };
 use crate::game_art::{
@@ -257,6 +258,300 @@ pub fn render_fader_key(
     draw_text(&mut pm, &sub_str, 72.0, 125.0, sub_sz, 128.0, muted || (has_game_art && hide_title), TextAlign::Center, sub_col, true);
 
     pm
+}
+
+pub struct VerticalSliderKeyParams<'a> {
+    pub connected: bool,
+    pub is_top: bool,
+    pub title: &'a str,
+    pub volume: i32,
+    pub muted: bool,
+    pub fmt: VolumeFormat,
+    pub live_meter: bool,
+    pub peak: f32,
+    pub peak_hold: f32,
+    pub slider_color: [u8; 4],
+    pub show_label: bool,
+    pub game_art: Option<&'a ResolvedGameArt>,
+}
+
+fn vu_gradient_rgba(frac: f32) -> [u8; 4] {
+    let green = [61, 179, 86, 255];
+    let yellow = [238, 206, 28, 255];
+    let red = [255, 50, 18, 255];
+    if frac < 0.65 {
+        green
+    } else if frac < 0.85 {
+        lerp_rgba(green, yellow, (frac - 0.65) / 0.20)
+    } else {
+        lerp_rgba(yellow, red, (frac - 0.85) / 0.15)
+    }
+}
+
+/// Renders either the Top (`+`) or Bottom (`-`) 144×144 LCD key of an auto-stitched `1×2`
+/// vertical volume slider + live VU meter (2× supersampled), matching Ballista Core Volume
+/// Control's minimalist fader aesthetic with optional full-height portrait Game Art.
+pub fn render_vertical_slider_key(p: &VerticalSliderKeyParams<'_>) -> Pixmap {
+    let s = 2.0f32;
+    let w = 144.0 * s;
+    let h = 144.0 * s;
+    let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
+
+    // Pure #000000 matte backdrop (matching Ballista Core Volume Control 1x2 slider)
+    fill_rounded_rect(&mut pm, 0.0, 0.0, w, h, 0.0, [0, 0, 0, 255]);
+
+    let bezel_gap = h * 0.13;
+    let vh = 2.0 * h + bezel_gap;
+    let y_shift = if p.is_top { 0.0 } else { h + bezel_gap };
+
+    // Optional stitched full-height Game Art backdrop spanning both Top & Bottom keys
+    let mut has_game_art = false;
+    let mut hide_title = false;
+    if p.connected {
+        if let Some(art) = p.game_art {
+            let vh_u32 = vh.round() as u32;
+            if let Some(bg) =
+                get_cached_backdrop(art, w as u32, vh_u32, 0.0, BackdropMode::SliderVertical, p.muted)
+            {
+                blit_premultiplied(&mut pm, &bg, 0, -(y_shift.round() as i32));
+                has_game_art = true;
+                hide_title = art.hide_title_overlay;
+            }
+        }
+    }
+
+    if !has_game_art && p.connected && p.muted {
+        fill_rounded_rect(&mut pm, 0.0, 0.0, w, h, 0.0, [239, 68, 68, 41]);
+    }
+
+    let active_rgb = if !p.connected {
+        [96, 102, 118, 210]
+    } else if p.muted {
+        [239, 68, 68, 255]
+    } else if p.live_meter {
+        [255, 255, 255, 255]
+    } else {
+        [p.slider_color[0], p.slider_color[1], p.slider_color[2], 255]
+    };
+
+    let vol_frac = if p.connected {
+        (p.volume.clamp(0, 100) as f32) / 100.0
+    } else {
+        0.5
+    };
+
+    let cx = w * 0.5;
+    let track_w = w * 0.155;
+    let track_r = track_w * 0.5;
+    let thumb_r = if p.show_label || !p.connected {
+        w * 0.122
+    } else {
+        w * 0.132
+    };
+    let stroke_w = (w * 0.042).max(2.1 * s);
+    let thumb_outer = thumb_r + stroke_w * 0.5;
+
+    let pad_top = if p.show_label || !p.connected {
+        h * 0.24 + thumb_outer
+    } else {
+        h * 0.06 + thumb_outer
+    };
+    let pad_bot = if p.show_label || !p.connected {
+        h * 0.25 + thumb_outer
+    } else {
+        h * 0.06 + thumb_outer
+    };
+    let top_y = pad_top;
+    let bot_y = (vh - pad_bot).max(top_y + 16.0 * s);
+    let track_len = bot_y - top_y;
+    let thumb_y = bot_y - track_len * vol_frac;
+
+    // Local coordinates shifted into this key's 288x288 viewport
+    let track_x = cx - track_w * 0.5;
+    let local_top_y = top_y - y_shift;
+    let local_bot_y = bot_y - y_shift;
+    let local_thumb_y = thumb_y - y_shift;
+
+    // Subtle dark pill interior when composited over Game Art so the fader & VU stay crisp
+    if has_game_art {
+        fill_rounded_rect(
+            &mut pm,
+            track_x,
+            local_top_y,
+            track_w,
+            track_len,
+            track_r,
+            [8, 10, 16, 185],
+        );
+    }
+
+    // 1. Clipped active fill & live VU inside the pill silhouette
+    if p.connected {
+        let fill_h = (local_bot_y - local_thumb_y).max(0.0);
+        if fill_h > 0.5 {
+            if let Some(pill_path) =
+                rounded_rect_path(track_x, local_top_y, track_w, track_len, track_r)
+            {
+                let mut mask = tiny_skia::Mask::new(w as u32, h as u32);
+                if let Some(ref mut m) = mask {
+                    m.fill_path(
+                        &pill_path,
+                        tiny_skia::FillRule::Winding,
+                        true,
+                        tiny_skia::Transform::identity(),
+                    );
+                }
+                let mask_ref = mask.as_ref();
+
+                if p.muted {
+                    fill_rect_masked(
+                        &mut pm,
+                        track_x,
+                        local_thumb_y,
+                        track_w,
+                        fill_h,
+                        [239, 68, 68, 255],
+                        mask_ref,
+                    );
+                } else if p.live_meter {
+                    // Subtle guide fill up to thumb
+                    fill_rect_masked(
+                        &mut pm,
+                        track_x,
+                        local_thumb_y,
+                        track_w,
+                        fill_h,
+                        [255, 255, 255, 56],
+                        mask_ref,
+                    );
+
+                    // Live green -> yellow -> red VU gradient rising from bottom to min(peak, vol_frac)
+                    let eff = p.peak.clamp(0.0, 1.0).min(vol_frac);
+                    if eff > 0.01 {
+                        let vu_h = track_len * eff;
+                        let segs = ((vu_h / (4.0 * s)).ceil() as usize).clamp(1, 56);
+                        let sh = vu_h / segs as f32;
+                        for i in 0..segs {
+                            let frac = ((i as f32) + 0.5) / segs as f32 * eff;
+                            let col = vu_gradient_rgba(frac);
+                            let sy = local_bot_y - (i as f32 + 1.0) * sh;
+                            fill_rect_masked(
+                                &mut pm,
+                                track_x,
+                                sy,
+                                track_w,
+                                sh + 1.2,
+                                col,
+                                mask_ref,
+                            );
+                        }
+                    }
+
+                    // Crisp red peak-hold tick
+                    if p.peak_hold > 0.03 {
+                        let hy = local_bot_y - track_len * p.peak_hold.clamp(0.0, 1.0).min(vol_frac);
+                        fill_rect_masked(
+                            &mut pm,
+                            track_x,
+                            hy - 1.5 * s,
+                            track_w,
+                            3.0 * s,
+                            [255, 78, 78, 255],
+                            mask_ref,
+                        );
+                    }
+                } else {
+                    // Solid fill in Slider Color (auto Mix/Ballista accent or custom color)
+                    fill_rect_masked(
+                        &mut pm,
+                        track_x,
+                        local_thumb_y,
+                        track_w,
+                        fill_h,
+                        active_rgb,
+                        mask_ref,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Hollow pill outline (sleek Core Volume Control silhouette)
+    let outline_alpha = if !p.connected {
+        165
+    } else if p.muted {
+        217
+    } else {
+        235
+    };
+    stroke_rounded_rect(
+        &mut pm,
+        track_x,
+        local_top_y,
+        track_w,
+        track_len,
+        track_r,
+        [active_rgb[0], active_rgb[1], active_rgb[2], outline_alpha],
+        (w * 0.032).max(1.8 * s),
+    );
+
+    // 3. Circular hollow-ring fader thumb with clean dark inner cutout
+    let cutout_col = if has_game_art {
+        [10, 12, 18, 255]
+    } else {
+        [0, 0, 0, 255]
+    };
+    fill_circle(&mut pm, cx, local_thumb_y, thumb_r + stroke_w * 0.5, cutout_col);
+    stroke_circle(&mut pm, cx, local_thumb_y, thumb_r, active_rgb, stroke_w);
+
+    // 4. Optional micro-labels (or Offline indicator)
+    if !p.connected {
+        if p.is_top {
+            let sz = fit_font_size(p.title, 27.0, 20.0, w * 0.88, true);
+            draw_text(&mut pm, p.title, cx, h * 0.145, sz, w * 0.88, true, TextAlign::Center, [180, 186, 202, 235], true);
+        } else {
+            draw_text(&mut pm, "Offline", cx, h * 0.915, 25.0, w * 0.88, true, TextAlign::Center, [120, 126, 142, 235], true);
+        }
+    } else if p.show_label {
+        if p.is_top && !(has_game_art && hide_title) {
+            let sz = fit_font_size(p.title, 28.0, 20.0, w * 0.88, true);
+            draw_text(
+                &mut pm,
+                p.title,
+                cx,
+                h * 0.145,
+                sz,
+                w * 0.88,
+                true,
+                TextAlign::Center,
+                [230, 235, 246, 245],
+                true,
+            );
+        }
+        if !p.is_top {
+            let txt = format_volume(p.volume, p.muted, p.fmt);
+            let col = if p.muted {
+                [239, 68, 68, 255]
+            } else {
+                [238, 242, 250, 248]
+            };
+            let sz = fit_font_size(&txt, 31.0, 21.0, w * 0.88, true);
+            draw_text(
+                &mut pm,
+                &txt,
+                cx,
+                h * 0.92,
+                sz,
+                w * 0.88,
+                true,
+                TextAlign::Center,
+                col,
+                true,
+            );
+        }
+    }
+
+    downsample_2x(&pm)
 }
 
 /// Renders the studio 144x144 dual-state glowing `FX` badge key matching WaveController's FX rack.
@@ -1413,6 +1708,282 @@ pub fn generate_game_art_screenshot(wc_panel_path: &Path, out_path: &Path) -> Re
         fill_rounded_rect(&mut canvas, kx as f32 - 3.0, ky as f32 - 3.0, 150.0, 150.0, 18.0, [0, 0, 0, 255]);
         stroke_rounded_rect(&mut canvas, kx as f32 - 3.0, ky as f32 - 3.0, 150.0, 150.0, 18.0, [58, 62, 80, 255], 1.5);
         blit_pixmap(&mut canvas, k, kx, ky);
+    }
+
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    canvas.save_png(out_path).map_err(|e| e.to_string())
+}
+
+/// Generates a visual verification sheet showcasing side-by-side `1×2` vertical sliders
+/// (Live VU Minimalist, Live VU + Labels, Stitched Portrait Game Art + VU, Custom Color, Muted).
+pub fn generate_vertical_slider_preview(out_path: &Path) -> Result<(), String> {
+    let mut canvas = Pixmap::new(1280, 620).ok_or("Pixmap alloc failed")?;
+    fill_linear_gradient(
+        &mut canvas,
+        0.0,
+        0.0,
+        1280.0,
+        620.0,
+        0.0,
+        (0.0, 0.0),
+        (1280.0, 620.0),
+        &[(0.0, [11, 12, 18, 255]), (1.0, [19, 22, 34, 255])],
+    );
+
+    draw_text(
+        &mut canvas,
+        "WaveController · Self-Aware 1×2 Vertical Volume Sliders & Live VU",
+        40.0,
+        48.0,
+        24.0,
+        1200.0,
+        true,
+        TextAlign::Left,
+        [244, 246, 255, 255],
+        false,
+    );
+    draw_text(
+        &mut canvas,
+        "Auto-stitches matching adjacent Channel, Sub-Mix & Master Mix keys per column — zero conflict side-by-side on Stream Deck XL",
+        40.0,
+        74.0,
+        14.0,
+        1200.0,
+        false,
+        TextAlign::Left,
+        [156, 168, 194, 255],
+        false,
+    );
+
+    let game_art = ["1903340", "1240440", "2357570", "1091500", "292030"]
+        .iter()
+        .find_map(|aid| {
+            find_local_steam_art(
+                aid,
+                &[
+                    "library_600x900_2x.jpg",
+                    "library_600x900.jpg",
+                    "library_capsule.jpg",
+                    "library_header.jpg",
+                    "header.jpg",
+                ],
+            )
+        })
+        .map(|path| ResolvedGameArt {
+            path,
+            mtime_secs: 1,
+            hide_title_overlay: true,
+        });
+
+    let cols: &[(&str, &str, VerticalSliderKeyParams<'_>, VerticalSliderKeyParams<'_>)] = &[
+        (
+            "Col 1 · Live VU",
+            "Minimalist (Default)",
+            VerticalSliderKeyParams {
+                connected: true,
+                is_top: true,
+                title: "Wave XLR",
+                volume: 92,
+                muted: false,
+                fmt: VolumeFormat::Percent,
+                live_meter: true,
+                peak: 0.72,
+                peak_hold: 0.84,
+                slider_color: [145, 70, 255, 255],
+                show_label: false,
+                game_art: None,
+            },
+            VerticalSliderKeyParams {
+                connected: true,
+                is_top: false,
+                title: "Wave XLR",
+                volume: 92,
+                muted: false,
+                fmt: VolumeFormat::Percent,
+                live_meter: true,
+                peak: 0.72,
+                peak_hold: 0.84,
+                slider_color: [145, 70, 255, 255],
+                show_label: false,
+                game_art: None,
+            },
+        ),
+        (
+            "Col 2 · Labels + VU",
+            "Channel / Sub-Mix",
+            VerticalSliderKeyParams {
+                connected: true,
+                is_top: true,
+                title: "Spotify",
+                volume: 68,
+                muted: false,
+                fmt: VolumeFormat::Percent,
+                live_meter: true,
+                peak: 0.62,
+                peak_hold: 0.67,
+                slider_color: [61, 179, 86, 255],
+                show_label: true,
+                game_art: None,
+            },
+            VerticalSliderKeyParams {
+                connected: true,
+                is_top: false,
+                title: "Spotify",
+                volume: 68,
+                muted: false,
+                fmt: VolumeFormat::Percent,
+                live_meter: true,
+                peak: 0.62,
+                peak_hold: 0.67,
+                slider_color: [61, 179, 86, 255],
+                show_label: true,
+                game_art: None,
+            },
+        ),
+        (
+            "Col 3 · Game Art",
+            "Stitched Portrait Cover",
+            VerticalSliderKeyParams {
+                connected: true,
+                is_top: true,
+                title: "Game Audio",
+                volume: 90,
+                muted: false,
+                fmt: VolumeFormat::Percent,
+                live_meter: true,
+                peak: 0.84,
+                peak_hold: 0.89,
+                slider_color: [145, 70, 255, 255],
+                show_label: true,
+                game_art: game_art.as_ref(),
+            },
+            VerticalSliderKeyParams {
+                connected: true,
+                is_top: false,
+                title: "Game Audio",
+                volume: 90,
+                muted: false,
+                fmt: VolumeFormat::Percent,
+                live_meter: true,
+                peak: 0.84,
+                peak_hold: 0.89,
+                slider_color: [145, 70, 255, 255],
+                show_label: true,
+                game_art: game_art.as_ref(),
+            },
+        ),
+        (
+            "Col 4 · Solid Color",
+            "VU Off · Mix Accent",
+            VerticalSliderKeyParams {
+                connected: true,
+                is_top: true,
+                title: "Personal Mix",
+                volume: 75,
+                muted: false,
+                fmt: VolumeFormat::Db,
+                live_meter: false,
+                peak: 0.0,
+                peak_hold: 0.0,
+                slider_color: [145, 70, 255, 255],
+                show_label: true,
+                game_art: None,
+            },
+            VerticalSliderKeyParams {
+                connected: true,
+                is_top: false,
+                title: "Personal Mix",
+                volume: 75,
+                muted: false,
+                fmt: VolumeFormat::Db,
+                live_meter: false,
+                peak: 0.0,
+                peak_hold: 0.0,
+                slider_color: [145, 70, 255, 255],
+                show_label: true,
+                game_art: None,
+            },
+        ),
+        (
+            "Col 5 · Muted",
+            "Long-Press Mute",
+            VerticalSliderKeyParams {
+                connected: true,
+                is_top: true,
+                title: "Discord",
+                volume: 55,
+                muted: true,
+                fmt: VolumeFormat::Percent,
+                live_meter: true,
+                peak: 0.0,
+                peak_hold: 0.0,
+                slider_color: [145, 70, 255, 255],
+                show_label: true,
+                game_art: None,
+            },
+            VerticalSliderKeyParams {
+                connected: true,
+                is_top: false,
+                title: "Discord",
+                volume: 55,
+                muted: true,
+                fmt: VolumeFormat::Percent,
+                live_meter: true,
+                peak: 0.0,
+                peak_hold: 0.0,
+                slider_color: [145, 70, 255, 255],
+                show_label: true,
+                game_art: None,
+            },
+        ),
+    ];
+
+    let start_x = 84;
+    let col_step = 236;
+    let top_y = 132;
+    let bot_y = 296;
+
+    for (i, (heading, sub, top_p, bot_p)) in cols.iter().enumerate() {
+        let kx = start_x + (i as i32) * col_step;
+        let card_x = kx as f32 - 20.0;
+        fill_rounded_rect(&mut canvas, card_x, 108.0, 184.0, 444.0, 20.0, [15, 17, 25, 255]);
+        stroke_rounded_rect(&mut canvas, card_x, 108.0, 184.0, 444.0, 20.0, [46, 52, 72, 220], 1.5);
+
+        let top_pm = render_vertical_slider_key(top_p);
+        let bot_pm = render_vertical_slider_key(bot_p);
+
+        for (pm_key, ky) in [(&top_pm, top_y), (&bot_pm, bot_y)] {
+            fill_rounded_rect(&mut canvas, kx as f32 - 4.0, ky as f32 - 4.0, 152.0, 152.0, 16.0, [0, 0, 0, 255]);
+            stroke_rounded_rect(&mut canvas, kx as f32 - 4.0, ky as f32 - 4.0, 152.0, 152.0, 16.0, [64, 70, 92, 230], 1.5);
+            blit_pixmap(&mut canvas, pm_key, kx, ky);
+        }
+
+        draw_text(
+            &mut canvas,
+            heading,
+            kx as f32 + 72.0,
+            492.0,
+            15.0,
+            172.0,
+            true,
+            TextAlign::Center,
+            [240, 244, 255, 255],
+            false,
+        );
+        draw_text(
+            &mut canvas,
+            sub,
+            kx as f32 + 72.0,
+            516.0,
+            12.5,
+            172.0,
+            false,
+            TextAlign::Center,
+            [148, 160, 188, 255],
+            false,
+        );
     }
 
     if let Some(parent) = out_path.parent() {

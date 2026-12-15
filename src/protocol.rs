@@ -151,6 +151,10 @@ pub struct BridgeCommand {
     #[serde(default)]
     pub norm_y: Option<f64>,
     #[serde(default)]
+    pub rows: Option<usize>,
+    #[serde(default)]
+    pub cols: Option<usize>,
+    #[serde(default)]
     pub sleeping: Option<bool>,
 }
 

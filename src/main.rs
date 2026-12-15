@@ -7,7 +7,7 @@ mod render_keys;
 mod wc_client;
 
 use draw::{parse_hex_rgba, write_png_atomic};
-use game_art::resolve_game_art;
+use game_art::{resolve_game_art, resolve_game_art_vertical_slider};
 use icons::BadgeKind;
 use protocol::{
     BridgeActionMeta, BridgeActionStateMeta, BridgeCommand, BridgeConfigRow, BridgeEvent,
@@ -18,9 +18,10 @@ use render_dial::{
     DialVuAnim, HardwareTelemetry, VolumeFormat, WavePalette,
 };
 use render_keys::{
-    effect_metadata, generate_game_art_screenshot, generate_store_assets, render_compact_mode_key,
-    render_effect_dial, render_effect_key, render_fader_key, render_fx_dial, render_fx_key,
-    render_hardware_key, render_monitor_mix_key,
+    effect_metadata, generate_game_art_screenshot, generate_store_assets,
+    generate_vertical_slider_preview, render_compact_mode_key, render_effect_dial,
+    render_effect_key, render_fader_key, render_fx_dial, render_fx_key, render_hardware_key,
+    render_monitor_mix_key, render_vertical_slider_key, VerticalSliderKeyParams,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,6 +38,74 @@ const PLUGIN_ID: &str = "com_oparada_BallistaWaveController";
 const PLUGIN_NAME: &str = "WaveController";
 const DEFAULT_GLOW_HEX: &str = "#9146FF";
 const LONG_PRESS_MS: u128 = 500;
+const LIVE_DROP_INHERIT_MIN_AGE_MS: u128 = 500;
+const SLIDER_REPEAT_DELAY_MS: u128 = 350;
+const SLIDER_REPEAT_INTERVAL_MS: u128 = 110;
+const SLIDER_LONG_PRESS_MUTE_MS: u128 = 500;
+const OPTIMISTIC_VOL_TTL_MS: u128 = 450;
+
+const SLIDER_STEP_OPTIONS: &[&str] = &["1%", "2%", "5% (Default)", "10%"];
+const SLIDER_STEP_VALUES: &[i32] = &[1, 2, 5, 10];
+
+// Unified Inspector row indices for auto-stitched 1x2 Vertical Volume Slider keys
+const ROW_SLIDER_BANNER: usize = 0;
+const ROW_SLIDER_TARGET_A: usize = 1;
+const ROW_SLIDER_TARGET_B: usize = 2;
+const ROW_SLIDER_STEP: usize = 3;
+const ROW_SLIDER_HOLD: usize = 4;
+const ROW_SLIDER_FMT: usize = 5;
+const ROW_SLIDER_VU: usize = 6;
+const ROW_SLIDER_COLOR: usize = 7;
+const ROW_SLIDER_COLOR_RESET: usize = 8;
+const ROW_SLIDER_LABEL: usize = 9;
+const ROW_SLIDER_GAME_ART: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldBehavior {
+    HoldToRepeat,
+    LongPressMute,
+    Disabled,
+}
+
+impl HoldBehavior {
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mute" | "long_press_mute" => Self::LongPressMute,
+            "disabled" | "off" | "none" => Self::Disabled,
+            _ => Self::HoldToRepeat,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::HoldToRepeat => "repeat",
+            Self::LongPressMute => "long_press_mute",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::HoldToRepeat => 0,
+            Self::LongPressMute => 1,
+            Self::Disabled => 2,
+        }
+    }
+
+    fn from_index(i: usize) -> Self {
+        match i {
+            1 => Self::LongPressMute,
+            2 => Self::Disabled,
+            _ => Self::HoldToRepeat,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SliderPairRole {
+    Top { bottom_slot: String },
+    Bottom { top_slot: String },
+}
 
 fn action_stem(action_id: &str) -> &str {
     action_id.rsplit("::").next().unwrap_or(action_id)
@@ -48,6 +117,19 @@ fn is_dial_slot(slot: &str) -> bool {
 
 fn slot_device_prefix(slot: &str) -> &str {
     slot.split("::").next().unwrap_or("")
+}
+
+/// Parses a standard LCD key slot (`"<device_key>::key_<idx>"`), excluding dials,
+/// touchscreens, and virtual Multi-Action step slots.
+fn parse_key_slot(slot: &str) -> Option<(&str, usize)> {
+    let (dev_key, tail) = slot.split_once("::")?;
+    let idx_str = tail.strip_prefix("key_")?;
+    let idx = idx_str.parse::<usize>().ok()?;
+    Some((dev_key, idx))
+}
+
+fn rgba_to_hex(col: [u8; 4]) -> String {
+    format!("#{:02X}{:02X}{:02X}", col[0], col[1], col[2])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,8 +176,13 @@ fn save_plugin_config(data_dir: &Path, cfg: &PluginConfig) {
 struct SlotInstance {
     action_id: String,
     settings: HashMap<String, Value>,
+    created_at: Instant,
     vu: DialVuAnim,
     dial_down_at: Option<Instant>,
+    key_held_since: Option<Instant>,
+    last_repeat_at: Option<Instant>,
+    long_press_fired: bool,
+    optimistic_vol: Option<(i32, Instant)>,
     device_flash_until: Option<(Instant, String)>,
     resting_sent: bool,
     last_static_sig: String,
@@ -103,17 +190,71 @@ struct SlotInstance {
 }
 
 impl SlotInstance {
+    #[cfg(test)]
     fn new(action_id: String, settings: HashMap<String, Value>) -> Self {
+        Self::new_at(action_id, settings, Instant::now())
+    }
+
+    fn new_at(action_id: String, settings: HashMap<String, Value>, created_at: Instant) -> Self {
         Self {
             action_id,
             settings,
+            created_at,
             vu: DialVuAnim::default(),
             dial_down_at: None,
+            key_held_since: None,
+            last_repeat_at: None,
+            long_press_fired: false,
+            optimistic_vol: None,
             device_flash_until: None,
             resting_sent: false,
             last_static_sig: String::new(),
             last_emitted_state: None,
         }
+    }
+
+    fn clear_key_hold(&mut self) {
+        self.key_held_since = None;
+        self.last_repeat_at = None;
+        self.long_press_fired = false;
+    }
+
+    fn effective_volume(&self, live_vol: i32, now: Instant) -> i32 {
+        if let Some((opt_v, at)) = self.optimistic_vol {
+            if now.duration_since(at).as_millis() < OPTIMISTIC_VOL_TTL_MS {
+                return opt_v;
+            }
+        }
+        live_vol
+    }
+
+    fn slider_step_size(&self) -> i32 {
+        self.get_i32("slider_step", 5).clamp(1, 20)
+    }
+
+    fn hold_behavior(&self) -> HoldBehavior {
+        HoldBehavior::from_str(&self.get_str("hold_behavior", "repeat"))
+    }
+
+    fn show_slider_label(&self) -> bool {
+        self.get_bool("show_slider_label", false)
+    }
+
+    fn slider_color_hex(&self) -> String {
+        self.get_str("slider_color", "")
+    }
+
+    /// Returns `true` when this key can automatically participate in a self-aware `1×2` vertical
+    /// slider pair (fader/volume actions in default `toggle` mode, excluding specialty key modes).
+    fn is_slider_eligible_key(&self) -> bool {
+        if !matches!(
+            action_stem(&self.action_id),
+            "ChannelMaster" | "SubMix" | "MixMaster"
+        ) {
+            return false;
+        }
+        let mode = self.get_str("key_mode", "toggle");
+        mode.is_empty() || mode == "toggle"
     }
 
     fn get_str(&self, key: &str, default: &str) -> String {
@@ -205,6 +346,7 @@ struct PluginState {
     config: PluginConfig,
     wc: WcClient,
     slots: HashMap<String, SlotInstance>,
+    device_grids: HashMap<String, (usize, usize)>,
     sleeping_devices: HashSet<String>,
     ballista_accent: [u8; 4],
 }
@@ -332,18 +474,251 @@ impl PluginState {
         !dev.is_empty() && self.sleeping_devices.contains(dev)
     }
 
+    fn slot_target_key(inst: &SlotInstance, wc: &WcState) -> Option<String> {
+        match action_stem(&inst.action_id) {
+            "ChannelMaster" => Some(format!("ch:{}", inst.configured_channel_id(wc, false))),
+            "SubMix" => Some(format!(
+                "sub:{}:{}",
+                inst.configured_mix_id(wc),
+                inst.configured_channel_id(wc, false)
+            )),
+            "MixMaster" => Some(format!("mix:{}", inst.configured_mix_id(wc))),
+            _ => None,
+        }
+    }
+
+    /// Strict column-isolated top-down greedy `1×2` vertical auto-stitching.
+    /// Side-by-side sliders in adjacent columns never interfere; 4 stacked keys in one column
+    /// cleanly form two independent `1×2` sliders (rows 0–1 and 2–3).
+    fn resolve_device_vertical_pairs(
+        &self,
+        dev_key: &str,
+        wc: &WcState,
+    ) -> HashMap<String, SliderPairRole> {
+        let mut pairs = HashMap::new();
+        let Some(&(rows, cols)) = self.device_grids.get(dev_key) else {
+            return pairs;
+        };
+        if rows < 2 || cols == 0 {
+            return pairs;
+        }
+        for c in 0..cols {
+            let mut r = 0usize;
+            while r + 1 < rows {
+                let top_slot = format!("{dev_key}::key_{}", r * cols + c);
+                let bot_slot = format!("{dev_key}::key_{}", (r + 1) * cols + c);
+                if let (Some(t_inst), Some(b_inst)) =
+                    (self.slots.get(&top_slot), self.slots.get(&bot_slot))
+                {
+                    if t_inst.is_slider_eligible_key()
+                        && b_inst.is_slider_eligible_key()
+                        && action_stem(&t_inst.action_id) == action_stem(&b_inst.action_id)
+                        && Self::slot_target_key(t_inst, wc) == Self::slot_target_key(b_inst, wc)
+                    {
+                        pairs.insert(
+                            top_slot.clone(),
+                            SliderPairRole::Top {
+                                bottom_slot: bot_slot.clone(),
+                            },
+                        );
+                        pairs.insert(bot_slot, SliderPairRole::Bottom { top_slot });
+                        r += 2;
+                        continue;
+                    }
+                }
+                r += 1;
+            }
+        }
+        pairs
+    }
+
+    fn vertical_pair_role(&self, slot: &str, wc: &WcState) -> Option<SliderPairRole> {
+        let (dev_key, _) = parse_key_slot(slot)?;
+        self.resolve_device_vertical_pairs(dev_key, wc).remove(slot)
+    }
+
+    /// Option B live-drop inheritance: when a fresh, unconfigured key (`settings.is_empty()`) is
+    /// dragged directly above or below an unpaired same-action key that has existed > 500 ms
+    /// (excluding startup/page-switch bursts), inherit its target + slider style automatically.
+    fn try_live_drop_inherit_settings(
+        &self,
+        slot: &str,
+        action_id: &str,
+        wc: &WcState,
+        now: Instant,
+    ) -> Option<HashMap<String, Value>> {
+        let stem = action_stem(action_id);
+        if !matches!(stem, "ChannelMaster" | "SubMix" | "MixMaster") {
+            return None;
+        }
+        let (dev_key, idx) = parse_key_slot(slot)?;
+        let &(rows, cols) = self.device_grids.get(dev_key)?;
+        if rows < 2 || cols == 0 {
+            return None;
+        }
+        let r = idx / cols;
+        let c = idx % cols;
+        let existing_pairs = self.resolve_device_vertical_pairs(dev_key, wc);
+
+        let mut candidates = Vec::new();
+        if r > 0 {
+            candidates.push(format!("{dev_key}::key_{}", (r - 1) * cols + c));
+        }
+        if r + 1 < rows {
+            candidates.push(format!("{dev_key}::key_{}", (r + 1) * cols + c));
+        }
+
+        for cand_slot in candidates {
+            if existing_pairs.contains_key(&cand_slot) {
+                continue;
+            }
+            let Some(cand) = self.slots.get(&cand_slot) else {
+                continue;
+            };
+            if action_stem(&cand.action_id) != stem || !cand.is_slider_eligible_key() {
+                continue;
+            }
+            if now.duration_since(cand.created_at).as_millis() < LIVE_DROP_INHERIT_MIN_AGE_MS {
+                continue;
+            }
+
+            let mut inherited = HashMap::new();
+            match stem {
+                "ChannelMaster" => {
+                    let ch_id = cand.configured_channel_id(wc, false);
+                    let ch_name = wc
+                        .find_channel(&ch_id)
+                        .map(|ch| ch.display_name())
+                        .unwrap_or_else(|| cand.get_str("channel_name", &capitalize(&ch_id)));
+                    inherited.insert("channel_id".into(), json!(ch_id));
+                    inherited.insert("channel_name".into(), json!(ch_name));
+                }
+                "SubMix" => {
+                    let mx_id = cand.configured_mix_id(wc);
+                    let mx_name = wc
+                        .find_mix(&mx_id)
+                        .map(|m| m.display_name())
+                        .unwrap_or_else(|| cand.get_str("mix_name", &capitalize(&mx_id)));
+                    let ch_id = cand.configured_channel_id(wc, false);
+                    let ch_name = wc
+                        .find_channel(&ch_id)
+                        .map(|ch| ch.display_name())
+                        .unwrap_or_else(|| cand.get_str("channel_name", &capitalize(&ch_id)));
+                    inherited.insert("mix_id".into(), json!(mx_id));
+                    inherited.insert("mix_name".into(), json!(mx_name));
+                    inherited.insert("channel_id".into(), json!(ch_id));
+                    inherited.insert("channel_name".into(), json!(ch_name));
+                }
+                "MixMaster" => {
+                    let mx_id = cand.configured_mix_id(wc);
+                    let mx_name = wc
+                        .find_mix(&mx_id)
+                        .map(|m| m.display_name())
+                        .unwrap_or_else(|| cand.get_str("mix_name", &capitalize(&mx_id)));
+                    inherited.insert("mix_id".into(), json!(mx_id));
+                    inherited.insert("mix_name".into(), json!(mx_name));
+                    let td = cand.get_str("target_device", "");
+                    if !td.is_empty() {
+                        inherited.insert("target_device".into(), json!(td));
+                    }
+                }
+                _ => {}
+            }
+            for k in [
+                "slider_step",
+                "hold_behavior",
+                "volume_format",
+                "live_meter",
+                "slider_color",
+                "show_slider_label",
+                "game_art_background",
+            ] {
+                if let Some(v) = cand.settings.get(k) {
+                    inherited.insert(k.to_string(), v.clone());
+                }
+            }
+            return Some(inherited);
+        }
+        None
+    }
+
+    fn reconcile_pair_changes(
+        &mut self,
+        dev_key: &str,
+        before: &HashMap<String, SliderPairRole>,
+        emitter: &HostEmitter,
+    ) {
+        let wc = self.wc.state.read().unwrap().clone();
+        let after = self.resolve_device_vertical_pairs(dev_key, &wc);
+        let mut changed: Vec<String> = Vec::new();
+        for s in before.keys().chain(after.keys()) {
+            if before.get(s) != after.get(s) && !changed.contains(s) {
+                changed.push(s.clone());
+            }
+        }
+        // Render Top slots before Bottom slots so VU & visuals update in lockstep
+        changed.sort_by_key(|s| match after.get(s) {
+            Some(SliderPairRole::Top { .. }) => 0,
+            Some(SliderPairRole::Bottom { .. }) => 1,
+            None => 2,
+        });
+        for s in changed {
+            if let Some(inst) = self.slots.get_mut(&s) {
+                inst.resting_sent = false;
+                inst.last_static_sig.clear();
+                inst.last_emitted_state = None;
+                if !after.contains_key(&s) {
+                    inst.clear_key_hold();
+                    inst.optimistic_vol = None;
+                }
+            }
+            if let Some(inst) = self.slots.get(&s).cloned() {
+                let rows = self.build_action_config_rows(&s, &inst);
+                emitter.emit(&BridgeEvent::ActionConfigRows {
+                    slot: s.clone(),
+                    rows,
+                });
+                self.render_and_emit_slot(&s, emitter, true);
+            }
+        }
+    }
+
+    fn any_key_held(&self) -> bool {
+        self.slots.values().any(|s| s.key_held_since.is_some())
+    }
+
     fn sync_wc_subscriptions(&self) {
         let wc_snap = self.wc.state.read().unwrap().clone();
-        let has_active_vu_dial = self.slots.iter().any(|(slot, inst)| {
-            !self.is_slot_sleeping(slot)
-                && is_dial_slot(slot)
-                && inst.live_meter()
-                && matches!(
-                    action_stem(&inst.action_id),
-                    "ChannelMaster" | "SubMix" | "MixMaster"
-                )
+        let mut all_paired: HashMap<String, SliderPairRole> = HashMap::new();
+        for dev_key in self.device_grids.keys() {
+            all_paired.extend(self.resolve_device_vertical_pairs(dev_key, &wc_snap));
+        }
+
+        let has_active_vu = self.slots.iter().any(|(slot, inst)| {
+            if self.is_slot_sleeping(slot) {
+                return false;
+            }
+            if is_dial_slot(slot) {
+                return inst.live_meter()
+                    && matches!(
+                        action_stem(&inst.action_id),
+                        "ChannelMaster" | "SubMix" | "MixMaster"
+                    );
+            }
+            if let Some(role) = all_paired.get(slot) {
+                let master_live = match role {
+                    SliderPairRole::Top { .. } => inst.live_meter(),
+                    SliderPairRole::Bottom { top_slot } => self
+                        .slots
+                        .get(top_slot)
+                        .map(|m| m.live_meter())
+                        .unwrap_or_else(|| inst.live_meter()),
+                };
+                return master_live;
+            }
+            false
         });
-        self.wc.set_meters_wanted(has_active_vu_dial);
+        self.wc.set_meters_wanted(has_active_vu);
 
         let mut fx_chs = HashSet::new();
         for inst in self.slots.values() {
@@ -469,10 +844,178 @@ impl PluginState {
         list
     }
 
+    fn build_vertical_slider_config_rows(
+        &self,
+        wc: &WcState,
+        stem: &str,
+        inst: &SlotInstance,
+        role: &SliderPairRole,
+    ) -> Vec<BridgeConfigRow> {
+        let mut rows = Vec::new();
+
+        // Row 0: CalloutRow explaining self-aware 1x2 vertical slider pairing
+        let mut r_banner = BridgeConfigRow::new(ROW_SLIDER_BANNER, "CalloutRow", "1×2 Vertical Volume Slider");
+        match role {
+            SliderPairRole::Top { bottom_slot } => {
+                let bot_num = parse_key_slot(bottom_slot).map(|(_, i)| i + 1).unwrap_or(0);
+                r_banner.title = "1×2 Vertical Volume Slider · Top Key (+)".into();
+                r_banner.subtitle = format!(
+                    "Auto-paired with Key {bot_num} below. Controls target, step, hold behavior, live VU & style for both keys."
+                );
+                r_banner.button_icon = "audio-volume-high-symbolic".into();
+            }
+            SliderPairRole::Bottom { top_slot } => {
+                let top_num = parse_key_slot(top_slot).map(|(_, i)| i + 1).unwrap_or(0);
+                r_banner.title = "1×2 Vertical Volume Slider · Bottom Key (-)".into();
+                r_banner.subtitle = format!(
+                    "Auto-paired with Key {top_num} above. Change target below to detach into a standalone 1×1 key, or configure slider options on Key {top_num}."
+                );
+                r_banner.button_icon = "audio-volume-low-symbolic".into();
+            }
+        }
+        rows.push(r_banner);
+
+        let is_top = matches!(role, SliderPairRole::Top { .. });
+        let mut is_game_ch = false;
+        let mut auto_accent = self.ballista_accent;
+
+        match stem {
+            "ChannelMaster" => {
+                let chs = self.channel_dropdown_entries(wc, false, None);
+                let cur_ch = inst.configured_channel_id(wc, false);
+                let sel = chs.iter().position(|(id, _)| id == &cur_ch).unwrap_or(0);
+                let eff_ch_id = chs.get(sel).map(|(id, _)| id.as_str()).unwrap_or(&cur_ch);
+                is_game_ch = wc
+                    .find_channel(eff_ch_id)
+                    .map(|c| c.is_game_channel())
+                    .unwrap_or(false);
+                let mut r_t1 = BridgeConfigRow::new(ROW_SLIDER_TARGET_A, "ComboRow", "Audio Channel");
+                r_t1.options = chs.iter().map(|(_, n)| n.clone()).collect();
+                r_t1.selected = sel;
+                rows.push(r_t1);
+            }
+            "SubMix" => {
+                let mixes = self.mix_dropdown_entries(wc);
+                let cur_mx = inst.configured_mix_id(wc);
+                let mx_sel = mixes.iter().position(|(id, _)| id == &cur_mx).unwrap_or(0);
+                let eff_mx = mixes.get(mx_sel).map(|(id, _)| id.as_str()).unwrap_or(&cur_mx);
+                auto_accent = Self::resolve_accent_for_mix(wc, Some(eff_mx), self.ballista_accent);
+
+                let mut r_t1 = BridgeConfigRow::new(ROW_SLIDER_TARGET_A, "ComboRow", "Target Mix Bus");
+                r_t1.options = mixes.iter().map(|(_, n)| n.clone()).collect();
+                r_t1.selected = mx_sel;
+                rows.push(r_t1);
+
+                let chs = self.channel_dropdown_entries(wc, false, Some(eff_mx));
+                let cur_ch = inst.configured_channel_id(wc, false);
+                let ch_sel = chs.iter().position(|(id, _)| id == &cur_ch).unwrap_or(0);
+                let eff_ch_id = chs.get(ch_sel).map(|(id, _)| id.as_str()).unwrap_or(&cur_ch);
+                is_game_ch = wc
+                    .find_channel(eff_ch_id)
+                    .map(|c| c.is_game_channel())
+                    .unwrap_or(false);
+                let mut r_t2 = BridgeConfigRow::new(ROW_SLIDER_TARGET_B, "ComboRow", "Audio Channel");
+                r_t2.subtitle = "Filtered to channels routed into the selected mix".into();
+                r_t2.options = chs.iter().map(|(_, n)| n.clone()).collect();
+                r_t2.selected = ch_sel;
+                rows.push(r_t2);
+            }
+            "MixMaster" => {
+                let mixes = self.mix_dropdown_entries(wc);
+                let cur_mx = inst.configured_mix_id(wc);
+                let mx_sel = mixes.iter().position(|(id, _)| id == &cur_mx).unwrap_or(0);
+                let eff_mx = mixes.get(mx_sel).map(|(id, _)| id.as_str()).unwrap_or(&cur_mx);
+                auto_accent = Self::resolve_accent_for_mix(wc, Some(eff_mx), self.ballista_accent);
+
+                let mut r_t1 = BridgeConfigRow::new(ROW_SLIDER_TARGET_A, "ComboRow", "Target Mix Bus");
+                r_t1.options = mixes.iter().map(|(_, n)| n.clone()).collect();
+                r_t1.selected = mx_sel;
+                rows.push(r_t1);
+            }
+            _ => {}
+        }
+
+        // Bottom partner only exposes target selector (for instant detach to 1x1)
+        if !is_top {
+            return rows;
+        }
+
+        // Master Top Key slider options (matching Ballista Core Volume Control 1x2 slider)
+        let cur_step = inst.slider_step_size();
+        let step_sel = SLIDER_STEP_VALUES
+            .iter()
+            .position(|&v| v == cur_step)
+            .unwrap_or(2);
+        let mut r_step = BridgeConfigRow::new(ROW_SLIDER_STEP, "ComboRow", "Volume Step Size");
+        r_step.options = SLIDER_STEP_OPTIONS.iter().map(|s| (*s).to_string()).collect();
+        r_step.selected = step_sel;
+        rows.push(r_step);
+
+        let mut r_hold = BridgeConfigRow::new(ROW_SLIDER_HOLD, "ComboRow", "Hold Behavior");
+        r_hold.subtitle = "Action when holding down the + or − slider key".into();
+        r_hold.options = vec![
+            "Hold to Repeat (Default)".into(),
+            "Long-Press Mute".into(),
+            "Disabled (Single Step)".into(),
+        ];
+        r_hold.selected = inst.hold_behavior().index();
+        rows.push(r_hold);
+
+        let mut r_fmt = BridgeConfigRow::new(ROW_SLIDER_FMT, "ComboRow", "Volume Display Format");
+        r_fmt.options = vec!["Percentage (%)".into(), "Decibels (dB)".into()];
+        r_fmt.selected = if inst.volume_format() == VolumeFormat::Db { 1 } else { 0 };
+        rows.push(r_fmt);
+
+        let live = inst.live_meter();
+        let mut r_vu = BridgeConfigRow::new(ROW_SLIDER_VU, "SwitchRow", "Live Peak Meter");
+        r_vu.subtitle = "Stream 30 FPS zero-disk VU levels inside the vertical fader".into();
+        r_vu.active = live;
+        rows.push(r_vu);
+
+        let custom_col = inst.slider_color_hex();
+        let eff_col = if !custom_col.is_empty() {
+            custom_col.clone()
+        } else {
+            rgba_to_hex(auto_accent)
+        };
+        let mut r_col = BridgeConfigRow::new(ROW_SLIDER_COLOR, "ColorRow", "Slider Color");
+        r_col.subtitle = "Fill & outline color when Live Peak Meter is disabled".into();
+        r_col.color = eff_col;
+        r_col.visible = !live;
+        rows.push(r_col);
+
+        let mut r_reset = BridgeConfigRow::new(ROW_SLIDER_COLOR_RESET, "ButtonRow", "");
+        r_reset.button_label = "Reset".into();
+        r_reset.button_icon = "edit-undo-symbolic".into();
+        r_reset.inline = true;
+        r_reset.visible = !live && !custom_col.is_empty();
+        rows.push(r_reset);
+
+        let mut r_lbl = BridgeConfigRow::new(ROW_SLIDER_LABEL, "SwitchRow", "Show Label");
+        r_lbl.subtitle = "Show target name on top key and volume readout on bottom key".into();
+        r_lbl.active = inst.show_slider_label();
+        rows.push(r_lbl);
+
+        if matches!(stem, "ChannelMaster" | "SubMix") {
+            let mut r_art = BridgeConfigRow::new(ROW_SLIDER_GAME_ART, "SwitchRow", "Game Art Background");
+            r_art.subtitle = "Span portrait game artwork continuously across both 1×2 slider keys".into();
+            r_art.active = inst.game_art_background();
+            r_art.visible = is_game_ch;
+            rows.push(r_art);
+        }
+
+        rows
+    }
+
     fn build_action_config_rows(&self, slot: &str, inst: &SlotInstance) -> Vec<BridgeConfigRow> {
         let wc = self.wc.state.read().unwrap().clone();
         let stem = action_stem(&inst.action_id);
         let is_dial = is_dial_slot(slot);
+        if !is_dial {
+            if let Some(role) = self.vertical_pair_role(slot, &wc) {
+                return self.build_vertical_slider_config_rows(&wc, stem, inst, &role);
+            }
+        }
         let mut rows = Vec::new();
 
         match stem {
@@ -848,9 +1391,196 @@ impl PluginState {
         let Some(inst) = self.slots.get(slot).cloned() else {
             return;
         };
+        let dev_key = parse_key_slot(slot).map(|(d, _)| d.to_string());
+        let before_pairs = dev_key
+            .as_deref()
+            .map(|d| self.resolve_device_vertical_pairs(d, &wc))
+            .unwrap_or_default();
         let stem = action_stem(&inst.action_id).to_string();
         let mut settings = inst.settings.clone();
         let mut rebuild_rows = false;
+
+        // Handle auto-stitched 1x2 Vertical Volume Slider Inspector edits
+        if !is_dial {
+            if let Some(role) = before_pairs.get(slot).cloned() {
+                match role {
+                    SliderPairRole::Bottom { .. } => {
+                        // Editing target on Bottom detaches it cleanly into a standalone 1x1 key
+                        match (stem.as_str(), idx) {
+                            ("ChannelMaster", ROW_SLIDER_TARGET_A) => {
+                                let chs = self.channel_dropdown_entries(&wc, false, None);
+                                if let Some(sel) = cmd.selected.and_then(|i| chs.get(i)) {
+                                    settings.insert("channel_id".into(), json!(sel.0));
+                                    settings.insert("channel_name".into(), json!(sel.1));
+                                }
+                            }
+                            ("SubMix", ROW_SLIDER_TARGET_A) => {
+                                let mixes = self.mix_dropdown_entries(&wc);
+                                if let Some(sel) = cmd.selected.and_then(|i| mixes.get(i)) {
+                                    settings.insert("mix_id".into(), json!(sel.0));
+                                    settings.insert("mix_name".into(), json!(sel.1));
+                                    let chs = self.channel_dropdown_entries(&wc, false, Some(&sel.0));
+                                    let cur_ch = settings
+                                        .get("channel_id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    if !chs.iter().any(|(id, _)| id == cur_ch) {
+                                        if let Some((cid, cname)) = chs.first() {
+                                            settings.insert("channel_id".into(), json!(cid));
+                                            settings.insert("channel_name".into(), json!(cname));
+                                        }
+                                    }
+                                }
+                            }
+                            ("SubMix", ROW_SLIDER_TARGET_B) => {
+                                let cur_mx = inst.configured_mix_id(&wc);
+                                let chs = self.channel_dropdown_entries(&wc, false, Some(&cur_mx));
+                                if let Some(sel) = cmd.selected.and_then(|i| chs.get(i)) {
+                                    settings.insert("channel_id".into(), json!(sel.0));
+                                    settings.insert("channel_name".into(), json!(sel.1));
+                                }
+                            }
+                            ("MixMaster", ROW_SLIDER_TARGET_A) => {
+                                let mixes = self.mix_dropdown_entries(&wc);
+                                if let Some(sel) = cmd.selected.and_then(|i| mixes.get(i)) {
+                                    settings.insert("mix_id".into(), json!(sel.0));
+                                    settings.insert("mix_name".into(), json!(sel.1));
+                                }
+                            }
+                            _ => return,
+                        }
+                        if let Some(slot_mut) = self.slots.get_mut(slot) {
+                            slot_mut.settings = settings.clone();
+                            slot_mut.last_static_sig.clear();
+                        }
+                        emitter.set_settings(slot, settings);
+                        self.sync_wc_subscriptions();
+                        if let Some(ref dkey) = dev_key {
+                            self.reconcile_pair_changes(dkey, &before_pairs, emitter);
+                        }
+                        return;
+                    }
+                    SliderPairRole::Top { bottom_slot } => {
+                        match idx {
+                            ROW_SLIDER_TARGET_A => match stem.as_str() {
+                                "ChannelMaster" => {
+                                    let chs = self.channel_dropdown_entries(&wc, false, None);
+                                    if let Some(sel) = cmd.selected.and_then(|i| chs.get(i)) {
+                                        settings.insert("channel_id".into(), json!(sel.0));
+                                        settings.insert("channel_name".into(), json!(sel.1));
+                                        rebuild_rows = true;
+                                    }
+                                }
+                                "SubMix" => {
+                                    let mixes = self.mix_dropdown_entries(&wc);
+                                    if let Some(sel) = cmd.selected.and_then(|i| mixes.get(i)) {
+                                        settings.insert("mix_id".into(), json!(sel.0));
+                                        settings.insert("mix_name".into(), json!(sel.1));
+                                        let chs = self.channel_dropdown_entries(&wc, false, Some(&sel.0));
+                                        let cur_ch = settings
+                                            .get("channel_id")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        if !chs.iter().any(|(id, _)| id == cur_ch) {
+                                            if let Some((cid, cname)) = chs.first() {
+                                                settings.insert("channel_id".into(), json!(cid));
+                                                settings.insert("channel_name".into(), json!(cname));
+                                            }
+                                        }
+                                        rebuild_rows = true;
+                                    }
+                                }
+                                "MixMaster" => {
+                                    let mixes = self.mix_dropdown_entries(&wc);
+                                    if let Some(sel) = cmd.selected.and_then(|i| mixes.get(i)) {
+                                        settings.insert("mix_id".into(), json!(sel.0));
+                                        settings.insert("mix_name".into(), json!(sel.1));
+                                        rebuild_rows = true;
+                                    }
+                                }
+                                _ => {}
+                            },
+                            ROW_SLIDER_TARGET_B if stem == "SubMix" => {
+                                let cur_mx = inst.configured_mix_id(&wc);
+                                let chs = self.channel_dropdown_entries(&wc, false, Some(&cur_mx));
+                                if let Some(sel) = cmd.selected.and_then(|i| chs.get(i)) {
+                                    settings.insert("channel_id".into(), json!(sel.0));
+                                    settings.insert("channel_name".into(), json!(sel.1));
+                                    rebuild_rows = true;
+                                }
+                            }
+                            ROW_SLIDER_STEP => {
+                                let step = SLIDER_STEP_VALUES
+                                    .get(cmd.selected.unwrap_or(2))
+                                    .copied()
+                                    .unwrap_or(5);
+                                settings.insert("slider_step".into(), json!(step));
+                            }
+                            ROW_SLIDER_HOLD => {
+                                let beh = HoldBehavior::from_index(cmd.selected.unwrap_or(0));
+                                settings.insert("hold_behavior".into(), json!(beh.as_str()));
+                            }
+                            ROW_SLIDER_FMT => {
+                                let fmt = if cmd.selected == Some(1) { "db" } else { "percent" };
+                                settings.insert("volume_format".into(), json!(fmt));
+                            }
+                            ROW_SLIDER_VU => {
+                                if let Some(a) = cmd.active {
+                                    settings.insert("live_meter".into(), json!(a));
+                                    rebuild_rows = true;
+                                }
+                            }
+                            ROW_SLIDER_COLOR => {
+                                if let Some(c) = &cmd.color {
+                                    settings.insert("slider_color".into(), json!(c));
+                                    rebuild_rows = true;
+                                }
+                            }
+                            ROW_SLIDER_COLOR_RESET => {
+                                settings.remove("slider_color");
+                                rebuild_rows = true;
+                            }
+                            ROW_SLIDER_LABEL => {
+                                if let Some(a) = cmd.active {
+                                    settings.insert("show_slider_label".into(), json!(a));
+                                }
+                            }
+                            ROW_SLIDER_GAME_ART if matches!(stem.as_str(), "ChannelMaster" | "SubMix") => {
+                                if let Some(a) = cmd.active {
+                                    settings.insert("game_art_background".into(), json!(a));
+                                }
+                            }
+                            _ => return,
+                        }
+
+                        // Sync Top Master settings atomically to both Top and Bottom slots
+                        for target_slot in [slot, bottom_slot.as_str()] {
+                            if let Some(sm) = self.slots.get_mut(target_slot) {
+                                sm.settings = settings.clone();
+                                sm.last_static_sig.clear();
+                                sm.optimistic_vol = None;
+                            }
+                            emitter.set_settings(target_slot, settings.clone());
+                        }
+                        self.sync_wc_subscriptions();
+                        if rebuild_rows {
+                            for target_slot in [slot, bottom_slot.as_str()] {
+                                if let Some(updated_inst) = self.slots.get(target_slot) {
+                                    let rows = self.build_action_config_rows(target_slot, updated_inst);
+                                    emitter.emit(&BridgeEvent::ActionConfigRows {
+                                        slot: target_slot.to_string(),
+                                        rows,
+                                    });
+                                }
+                            }
+                        }
+                        self.render_and_emit_slot(slot, emitter, true);
+                        self.render_and_emit_slot(&bottom_slot, emitter, true);
+                        return;
+                    }
+                }
+            }
+        }
 
         match stem.as_str() {
             "ChannelMaster" => match idx {
@@ -1148,6 +1878,9 @@ impl PluginState {
         }
         emitter.set_settings(slot, settings);
         self.sync_wc_subscriptions();
+        if let Some(ref dkey) = dev_key {
+            self.reconcile_pair_changes(dkey, &before_pairs, emitter);
+        }
         if rebuild_rows {
             if let Some(updated_inst) = self.slots.get(slot) {
                 let rows = self.build_action_config_rows(slot, updated_inst);
@@ -1264,11 +1997,157 @@ impl PluginState {
         })
     }
 
+    fn adjust_vertical_slider_pair(
+        &mut self,
+        top_slot: &str,
+        bot_slot: &str,
+        delta: i32,
+        emitter: &HostEmitter,
+    ) {
+        let Some(master) = self.slots.get(top_slot).cloned() else {
+            return;
+        };
+        let wc = self.wc.state.read().unwrap().clone();
+        let now = Instant::now();
+        let new_vol = match action_stem(&master.action_id) {
+            "ChannelMaster" => {
+                let ch_id = master.configured_channel_id(&wc, false);
+                let (live_vol, _) = wc.channel_master_vol(&ch_id);
+                let cur = master.effective_volume(live_vol, now);
+                let next = (cur + delta).clamp(0, 100);
+                self.wc.set_channel_volume(&ch_id, next, None, None);
+                next
+            }
+            "SubMix" => {
+                let ch_id = master.configured_channel_id(&wc, false);
+                let mx_id = master.configured_mix_id(&wc);
+                let (live_vol, _, _) = wc.submix_vol(&ch_id, &mx_id);
+                let cur = master.effective_volume(live_vol, now);
+                let next = (cur + delta).clamp(0, 100);
+                self.wc.set_channel_volume(&ch_id, next, Some(&mx_id), None);
+                next
+            }
+            "MixMaster" => {
+                let mx_id = master.configured_mix_id(&wc);
+                let (live_vol, _) = wc.mix_master_vol(&mx_id);
+                let cur = master.effective_volume(live_vol, now);
+                let next = (cur + delta).clamp(0, 100);
+                self.wc.set_mix_master_volume(&mx_id, next, None);
+                next
+            }
+            _ => return,
+        };
+
+        for s in [top_slot, bot_slot] {
+            if let Some(inst) = self.slots.get_mut(s) {
+                inst.optimistic_vol = Some((new_vol, now));
+                inst.vu.last_adjust_at = Some(now);
+                inst.last_static_sig.clear();
+            }
+        }
+        self.render_and_emit_slot(top_slot, emitter, true);
+        self.render_and_emit_slot(bot_slot, emitter, true);
+    }
+
+    fn toggle_vertical_slider_pair_mute(
+        &mut self,
+        top_slot: &str,
+        bot_slot: &str,
+        emitter: &HostEmitter,
+    ) {
+        let Some(master) = self.slots.get(top_slot).cloned() else {
+            return;
+        };
+        let wc = self.wc.state.read().unwrap().clone();
+        match action_stem(&master.action_id) {
+            "ChannelMaster" => {
+                let ch_id = master.configured_channel_id(&wc, false);
+                let (vol, muted) = wc.channel_master_vol(&ch_id);
+                self.wc.set_channel_volume(&ch_id, vol, None, Some(!muted));
+            }
+            "SubMix" => {
+                let ch_id = master.configured_channel_id(&wc, false);
+                let mx_id = master.configured_mix_id(&wc);
+                let (vol, muted, _) = wc.submix_vol(&ch_id, &mx_id);
+                self.wc.set_channel_volume(&ch_id, vol, Some(&mx_id), Some(!muted));
+            }
+            "MixMaster" => {
+                let mx_id = master.configured_mix_id(&wc);
+                let (vol, muted) = wc.mix_master_vol(&mx_id);
+                self.wc.set_mix_master_volume(&mx_id, vol, Some(!muted));
+            }
+            _ => return,
+        }
+        for s in [top_slot, bot_slot] {
+            if let Some(inst) = self.slots.get_mut(s) {
+                inst.last_static_sig.clear();
+            }
+        }
+        self.render_and_emit_slot(top_slot, emitter, true);
+        self.render_and_emit_slot(bot_slot, emitter, true);
+    }
+
     fn handle_key_event(&mut self, slot: &str, is_down: bool, emitter: &HostEmitter) {
         let Some(inst) = self.slots.get(slot).cloned() else {
             return;
         };
         let wc = self.wc.state.read().unwrap().clone();
+
+        // Intercept auto-stitched 1x2 Vertical Volume Slider presses & holds
+        if let Some(role) = self.vertical_pair_role(slot, &wc) {
+            let (top_slot, bot_slot, dir) = match role {
+                SliderPairRole::Top { bottom_slot } => (slot.to_string(), bottom_slot, 1i32),
+                SliderPairRole::Bottom { top_slot } => (top_slot, slot.to_string(), -1i32),
+            };
+            let master = self.slots.get(&top_slot).cloned().unwrap_or(inst);
+            let step = master.slider_step_size();
+            let beh = master.hold_behavior();
+            let now = Instant::now();
+
+            if is_down {
+                match beh {
+                    HoldBehavior::HoldToRepeat => {
+                        self.adjust_vertical_slider_pair(&top_slot, &bot_slot, dir * step, emitter);
+                        if let Some(s) = self.slots.get_mut(slot) {
+                            s.key_held_since = Some(now);
+                            s.last_repeat_at = Some(now);
+                            s.long_press_fired = false;
+                        }
+                    }
+                    HoldBehavior::LongPressMute => {
+                        if let Some(s) = self.slots.get_mut(slot) {
+                            s.key_held_since = Some(now);
+                            s.last_repeat_at = None;
+                            s.long_press_fired = false;
+                        }
+                    }
+                    HoldBehavior::Disabled => {
+                        self.adjust_vertical_slider_pair(&top_slot, &bot_slot, dir * step, emitter);
+                        if let Some(s) = self.slots.get_mut(slot) {
+                            s.clear_key_hold();
+                        }
+                    }
+                }
+            } else {
+                let fire_tap_step = self
+                    .slots
+                    .get(slot)
+                    .map(|s| {
+                        beh == HoldBehavior::LongPressMute
+                            && s.key_held_since.is_some()
+                            && !s.long_press_fired
+                    })
+                    .unwrap_or(false);
+                if let Some(s) = self.slots.get_mut(slot) {
+                    s.clear_key_hold();
+                }
+                if fire_tap_step {
+                    self.adjust_vertical_slider_pair(&top_slot, &bot_slot, dir * step, emitter);
+                }
+            }
+            return;
+        }
+
         let stem = action_stem(&inst.action_id);
 
         match stem {
@@ -1558,9 +2437,157 @@ impl PluginState {
         self.render_and_emit_slot(slot, emitter, true);
     }
 
+    fn render_paired_vertical_slider_slot(
+        &mut self,
+        slot: &str,
+        role: &SliderPairRole,
+        wc: &WcState,
+        now: Instant,
+    ) -> Option<(Pixmap, String, Option<usize>, bool)> {
+        let (is_top, master_slot) = match role {
+            SliderPairRole::Top { .. } => (true, slot.to_string()),
+            SliderPairRole::Bottom { top_slot } => (false, top_slot.clone()),
+        };
+
+        let master_snap = self.slots.get(&master_slot).cloned()?;
+        let stem = action_stem(&master_snap.action_id);
+        let fmt = master_snap.volume_format();
+        let live = master_snap.live_meter();
+        let show_label = master_snap.show_slider_label();
+        let custom_col_hex = master_snap.slider_color_hex();
+
+        let (target_sig, title, live_vol, muted, raw_peak, vu_enabled, auto_accent, game_art) =
+            match stem {
+                "ChannelMaster" => {
+                    let ch_id = master_snap.configured_channel_id(wc, false);
+                    let ch = wc.find_channel(&ch_id);
+                    let title = ch
+                        .map(|c| c.display_name())
+                        .unwrap_or_else(|| capitalize(&ch_id));
+                    let (vol, muted) = wc.channel_master_vol(&ch_id);
+                    let peak = wc.channel_peak(&ch_id);
+                    let art = if master_snap.game_art_background() {
+                        ch.and_then(|c| resolve_game_art_vertical_slider(c, wc.enable_game_banners))
+                    } else {
+                        None
+                    };
+                    (
+                        format!("ch:{ch_id}"),
+                        title,
+                        vol,
+                        muted,
+                        peak,
+                        live && wc.connected,
+                        self.ballista_accent,
+                        art,
+                    )
+                }
+                "SubMix" => {
+                    let ch_id = master_snap.configured_channel_id(wc, false);
+                    let mx_id = master_snap.configured_mix_id(wc);
+                    let ch = wc.find_channel(&ch_id);
+                    let title = ch
+                        .map(|c| c.display_name())
+                        .unwrap_or_else(|| capitalize(&ch_id));
+                    let (vol, muted, enabled) = wc.submix_vol(&ch_id, &mx_id);
+                    let peak = wc.submix_peak(&ch_id, &mx_id);
+                    let accent =
+                        Self::resolve_accent_for_mix(wc, Some(&mx_id), self.ballista_accent);
+                    let art = if master_snap.game_art_background() {
+                        ch.and_then(|c| resolve_game_art_vertical_slider(c, wc.enable_game_banners))
+                    } else {
+                        None
+                    };
+                    (
+                        format!("sub:{mx_id}:{ch_id}"),
+                        title,
+                        vol,
+                        muted,
+                        peak,
+                        live && wc.connected && enabled,
+                        accent,
+                        art,
+                    )
+                }
+                "MixMaster" => {
+                    let mx_id = master_snap.configured_mix_id(wc);
+                    let mx = wc.find_mix(&mx_id);
+                    let title = mx
+                        .map(|m| m.display_name())
+                        .unwrap_or_else(|| capitalize(&mx_id));
+                    let (vol, muted) = wc.mix_master_vol(&mx_id);
+                    let peak = wc.mix_peak(&mx_id);
+                    let accent =
+                        Self::resolve_accent_for_mix(wc, Some(&mx_id), self.ballista_accent);
+                    (
+                        format!("mix:{mx_id}"),
+                        title,
+                        vol,
+                        muted,
+                        peak,
+                        live && wc.connected,
+                        accent,
+                        None,
+                    )
+                }
+                _ => return None,
+            };
+
+        let vol = master_snap.effective_volume(live_vol, now);
+        let slider_color = if !custom_col_hex.is_empty() {
+            parse_hex_rgba(&custom_col_hex).unwrap_or(auto_accent)
+        } else {
+            auto_accent
+        };
+
+        // Step VU strictly on Top Master so Top & Bottom stay in mathematical lockstep
+        let (mono_peak, peak_hold, animating) = if is_top {
+            let top_inst = self.slots.get_mut(&master_slot)?;
+            top_inst.vu.step(raw_peak, vu_enabled, muted, now);
+            (
+                top_inst.vu.peak_l.max(top_inst.vu.peak_r),
+                top_inst.vu.peak_hold,
+                top_inst.vu.is_active(now),
+            )
+        } else if let Some(top_inst) = self.slots.get(&master_slot) {
+            (
+                top_inst.vu.peak_l.max(top_inst.vu.peak_r),
+                top_inst.vu.peak_hold,
+                top_inst.vu.is_active(now),
+            )
+        } else {
+            (0.0, 0.0, false)
+        };
+
+        let sig = format!(
+            "vslider|{target_sig}|{is_top}|{title}|{vol}|{muted}|{live}|{fmt:?}|{show_label}|{slider_color:?}|{game_art:?}|{}|{:.2}|{:.2}",
+            wc.connected, mono_peak, peak_hold
+        );
+        let pm = render_vertical_slider_key(&VerticalSliderKeyParams {
+            connected: wc.connected,
+            is_top,
+            title: &title,
+            volume: vol,
+            muted,
+            fmt,
+            live_meter: live,
+            peak: mono_peak,
+            peak_hold,
+            slider_color,
+            show_label,
+            game_art: game_art.as_ref(),
+        });
+        Some((pm, sig, Some(if muted { 1 } else { 0 }), animating))
+    }
+
     fn render_slot(&mut self, slot: &str, now: Instant) -> Option<(Pixmap, String, Option<usize>, bool)> {
         let wc = self.wc.state.read().unwrap().clone();
         let is_dial = is_dial_slot(slot);
+        if !is_dial {
+            if let Some(role) = self.vertical_pair_role(slot, &wc) {
+                return self.render_paired_vertical_slider_slot(slot, &role, &wc, now);
+            }
+        }
         let ballista_accent = self.ballista_accent;
         let inst = self.slots.get_mut(slot)?;
         let stem = action_stem(&inst.action_id).to_string();
@@ -2079,19 +3106,108 @@ impl PluginState {
     }
 
     fn render_all_slots(&mut self, emitter: &HostEmitter, force: bool) {
-        let keys: Vec<String> = self.slots.keys().cloned().collect();
+        let wc = self.wc.state.read().unwrap().clone();
+        let mut all_paired: HashMap<String, SliderPairRole> = HashMap::new();
+        for dev_key in self.device_grids.keys() {
+            all_paired.extend(self.resolve_device_vertical_pairs(dev_key, &wc));
+        }
+        let mut keys: Vec<String> = self.slots.keys().cloned().collect();
+        // Always render Top slider keys before Bottom slider keys so VU stays in lockstep
+        keys.sort_by_key(|s| match all_paired.get(s) {
+            Some(SliderPairRole::Top { .. }) => 0,
+            Some(SliderPairRole::Bottom { .. }) => 1,
+            None => 2,
+        });
         for slot in keys {
             self.render_and_emit_slot(&slot, emitter, force);
         }
     }
 
-    fn tick_live_dials(&mut self, emitter: &HostEmitter) {
-        let keys: Vec<String> = self
+    fn tick_held_slider_keys(&mut self, emitter: &HostEmitter) {
+        let now = Instant::now();
+        let wc = self.wc.state.read().unwrap().clone();
+        let held_slots: Vec<String> = self
             .slots
             .iter()
-            .filter(|(slot, _)| !self.is_slot_sleeping(slot) && is_dial_slot(slot))
+            .filter(|(slot, inst)| !self.is_slot_sleeping(slot) && inst.key_held_since.is_some())
             .map(|(k, _)| k.clone())
             .collect();
+
+        for slot in held_slots {
+            let Some(role) = self.vertical_pair_role(&slot, &wc) else {
+                if let Some(s) = self.slots.get_mut(&slot) {
+                    s.clear_key_hold();
+                }
+                continue;
+            };
+            let (top_slot, bot_slot, dir) = match role {
+                SliderPairRole::Top { bottom_slot } => (slot.clone(), bottom_slot, 1i32),
+                SliderPairRole::Bottom { top_slot } => (top_slot, slot.clone(), -1i32),
+            };
+            let Some(master) = self.slots.get(&top_slot).cloned() else {
+                continue;
+            };
+            let beh = master.hold_behavior();
+            let step = master.slider_step_size();
+            let Some((held_at, last_rep, fired)) = self
+                .slots
+                .get(&slot)
+                .and_then(|s| s.key_held_since.map(|t| (t, s.last_repeat_at, s.long_press_fired)))
+            else {
+                continue;
+            };
+
+            match beh {
+                HoldBehavior::HoldToRepeat => {
+                    if now.duration_since(held_at).as_millis() >= SLIDER_REPEAT_DELAY_MS {
+                        let due = last_rep
+                            .map(|t| now.duration_since(t).as_millis() >= SLIDER_REPEAT_INTERVAL_MS)
+                            .unwrap_or(true);
+                        if due {
+                            if let Some(s) = self.slots.get_mut(&slot) {
+                                s.last_repeat_at = Some(now);
+                            }
+                            self.adjust_vertical_slider_pair(&top_slot, &bot_slot, dir * step, emitter);
+                        }
+                    }
+                }
+                HoldBehavior::LongPressMute => {
+                    if !fired
+                        && now.duration_since(held_at).as_millis() >= SLIDER_LONG_PRESS_MUTE_MS
+                    {
+                        if let Some(s) = self.slots.get_mut(&slot) {
+                            s.long_press_fired = true;
+                        }
+                        self.toggle_vertical_slider_pair_mute(&top_slot, &bot_slot, emitter);
+                    }
+                }
+                HoldBehavior::Disabled => {}
+            }
+        }
+    }
+
+    fn tick_live_slots(&mut self, emitter: &HostEmitter) {
+        let wc = self.wc.state.read().unwrap().clone();
+        let mut all_paired: HashMap<String, SliderPairRole> = HashMap::new();
+        for dev_key in self.device_grids.keys() {
+            all_paired.extend(self.resolve_device_vertical_pairs(dev_key, &wc));
+        }
+
+        let mut keys: Vec<String> = self
+            .slots
+            .keys()
+            .filter(|slot| {
+                !self.is_slot_sleeping(slot)
+                    && (is_dial_slot(slot) || all_paired.contains_key(slot.as_str()))
+            })
+            .cloned()
+            .collect();
+        // Top slider keys step VU before Bottom partner keys read it
+        keys.sort_by_key(|s| match all_paired.get(s) {
+            Some(SliderPairRole::Top { .. }) => 0,
+            Some(SliderPairRole::Bottom { .. }) => 1,
+            None => 2,
+        });
         for slot in keys {
             self.render_and_emit_slot(&slot, emitter, false);
         }
@@ -2117,6 +3233,25 @@ async fn main() {
             }
             Err(e) => {
                 eprintln!("[Ballista WaveController] Game-art screenshot failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--generate-slider-preview") {
+        let out_png = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("slider_1x2_preview.png"));
+        match generate_vertical_slider_preview(&out_png) {
+            Ok(()) => {
+                println!(
+                    "[Ballista WaveController] Generated 1x2 vertical slider preview: {}",
+                    out_png.display()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("[Ballista WaveController] Slider preview failed: {e}");
                 std::process::exit(1);
             }
         }
@@ -2162,6 +3297,7 @@ async fn main() {
         config,
         wc,
         slots: HashMap::new(),
+        device_grids: HashMap::new(),
         sleeping_devices: HashSet::new(),
         ballista_accent: init_accent,
     };
@@ -2183,8 +3319,9 @@ async fn main() {
         }
     });
 
-    let mut frame_interval = tokio::time::interval(Duration::from_millis(33));
-    frame_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(16));
+    tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_vu_tick = Instant::now();
 
     loop {
         tokio::select! {
@@ -2213,22 +3350,63 @@ async fn main() {
 
                     "create_action" => {
                         if let (Some(slot), Some(action_id)) = (cmd.slot.clone(), cmd.action_id.clone()) {
-                            let settings = cmd.settings.unwrap_or_default();
-                            st.slots.insert(slot.clone(), SlotInstance::new(action_id, settings));
+                            let dev_key = parse_key_slot(&slot).map(|(d, _)| d.to_string());
+                            if let (Some(dkey), Some(r), Some(c)) = (dev_key.as_deref(), cmd.rows, cmd.cols) {
+                                if r > 0 && c > 0 {
+                                    st.device_grids.insert(dkey.to_string(), (r, c));
+                                }
+                            }
+                            let wc_snap = st.wc.state.read().unwrap().clone();
+                            let before_pairs = dev_key
+                                .as_deref()
+                                .map(|d| st.resolve_device_vertical_pairs(d, &wc_snap))
+                                .unwrap_or_default();
+
+                            let now = Instant::now();
+                            let mut settings = cmd.settings.unwrap_or_default();
+                            let mut inherited_live_drop = false;
+                            if settings.is_empty() {
+                                if let Some(inherited) =
+                                    st.try_live_drop_inherit_settings(&slot, &action_id, &wc_snap, now)
+                                {
+                                    settings = inherited;
+                                    inherited_live_drop = true;
+                                }
+                            }
+
+                            st.slots.insert(slot.clone(), SlotInstance::new_at(action_id, settings.clone(), now));
+                            if inherited_live_drop {
+                                emitter.set_settings(&slot, settings);
+                            }
                             st.sync_wc_subscriptions();
-                            let rows = st.build_action_config_rows(&slot, &st.slots[&slot]);
-                            emitter.emit(&BridgeEvent::ActionConfigRows {
-                                slot: slot.clone(),
-                                rows,
-                            });
+
+                            if let Some(ref dkey) = dev_key {
+                                st.reconcile_pair_changes(dkey, &before_pairs, &emitter);
+                            }
+                            if let Some(inst) = st.slots.get(&slot) {
+                                let rows = st.build_action_config_rows(&slot, inst);
+                                emitter.emit(&BridgeEvent::ActionConfigRows {
+                                    slot: slot.clone(),
+                                    rows,
+                                });
+                            }
                             st.render_and_emit_slot(&slot, &emitter, true);
                         }
                     }
 
                     "destroy_action" => {
                         if let Some(slot) = cmd.slot.as_deref() {
+                            let dev_key = parse_key_slot(slot).map(|(d, _)| d.to_string());
+                            let wc_snap = st.wc.state.read().unwrap().clone();
+                            let before_pairs = dev_key
+                                .as_deref()
+                                .map(|d| st.resolve_device_vertical_pairs(d, &wc_snap))
+                                .unwrap_or_default();
                             st.slots.remove(slot);
                             st.sync_wc_subscriptions();
+                            if let Some(ref dkey) = dev_key {
+                                st.reconcile_pair_changes(dkey, &before_pairs, &emitter);
+                            }
                         }
                     }
 
@@ -2247,11 +3425,21 @@ async fn main() {
 
                     "update_action_settings" => {
                         if let (Some(slot), Some(settings)) = (cmd.slot.as_deref(), cmd.settings) {
+                            let dev_key = parse_key_slot(slot).map(|(d, _)| d.to_string());
+                            let wc_snap = st.wc.state.read().unwrap().clone();
+                            let before_pairs = dev_key
+                                .as_deref()
+                                .map(|d| st.resolve_device_vertical_pairs(d, &wc_snap))
+                                .unwrap_or_default();
                             if let Some(inst) = st.slots.get_mut(slot) {
                                 inst.settings = settings;
                                 inst.last_static_sig.clear();
+                                inst.optimistic_vol = None;
                             }
                             st.sync_wc_subscriptions();
+                            if let Some(ref dkey) = dev_key {
+                                st.reconcile_pair_changes(dkey, &before_pairs, &emitter);
+                            }
                             st.render_and_emit_slot(slot, &emitter, true);
                         }
                     }
@@ -2340,6 +3528,12 @@ async fn main() {
                             let sleeping = cmd.sleeping.unwrap_or(false);
                             if sleeping {
                                 st.sleeping_devices.insert(dev_key.to_string());
+                                let prefix = format!("{dev_key}::");
+                                for (k, inst) in st.slots.iter_mut() {
+                                    if k.starts_with(&prefix) {
+                                        inst.clear_key_hold();
+                                    }
+                                }
                             } else {
                                 st.sleeping_devices.remove(dev_key);
                             }
@@ -2379,8 +3573,15 @@ async fn main() {
                 st.render_all_slots(&emitter, false);
             }
 
-            _ = frame_interval.tick() => {
-                st.tick_live_dials(&emitter);
+            _ = tick_interval.tick() => {
+                if st.any_key_held() {
+                    st.tick_held_slider_keys(&emitter);
+                }
+                let vu_period_ms = (1000 / st.config.vu_fps.clamp(15, 30)) as u64;
+                if last_vu_tick.elapsed() >= Duration::from_millis(vu_period_ms) {
+                    last_vu_tick = Instant::now();
+                    st.tick_live_slots(&emitter);
+                }
             }
         }
     }
@@ -2532,6 +3733,158 @@ mod tests {
             if icon.ends_with(".svg") {
                 assert!(root.join(icon).is_file(), "Missing manifest SVG: {icon}");
             }
+        }
+    }
+
+    fn make_test_state_with_xl_grid() -> (PluginState, WcState) {
+        let notify = Arc::new(Notify::new());
+        let wc = WcClient::start(notify);
+        let mut st = PluginState {
+            plugin_dir: None,
+            data_dir: std::env::temp_dir().join("ballista_wc_test_data"),
+            cache_dir: std::env::temp_dir().join("ballista_wc_test_cache"),
+            config: PluginConfig::default(),
+            wc,
+            slots: HashMap::new(),
+            device_grids: HashMap::new(),
+            sleeping_devices: HashSet::new(),
+            ballista_accent: [145, 70, 255, 255],
+        };
+        // Stream Deck XL: 4 rows x 8 columns
+        st.device_grids.insert("xl0".into(), (4, 8));
+        (st, WcState::default())
+    }
+
+    #[tokio::test]
+    async fn vertical_pairs_isolate_side_by_side_and_stacked_xl_sliders() {
+        let (mut st, wc) = make_test_state_with_xl_grid();
+        let ch_act = format!("{PLUGIN_ID}::ChannelMaster");
+        let sub_act = format!("{PLUGIN_ID}::SubMix");
+        let mix_act = format!("{PLUGIN_ID}::MixMaster");
+
+        let ch_s = |id: &str| {
+            let mut m = HashMap::new();
+            m.insert("channel_id".into(), json!(id));
+            m
+        };
+        let sub_s = |mx: &str, ch: &str| {
+            let mut m = HashMap::new();
+            m.insert("mix_id".into(), json!(mx));
+            m.insert("channel_id".into(), json!(ch));
+            m
+        };
+        let mix_s = |mx: &str| {
+            let mut m = HashMap::new();
+            m.insert("mix_id".into(), json!(mx));
+            m
+        };
+
+        // Three side-by-side 1x2 sliders across Cols 0, 1, 2 (rows 0-1)
+        // Col 0: ChannelMaster (mic), Col 1: ChannelMaster (spotify), Col 2: MixMaster (personal)
+        st.slots.insert("xl0::key_0".into(), SlotInstance::new(ch_act.clone(), ch_s("mic")));
+        st.slots.insert("xl0::key_8".into(), SlotInstance::new(ch_act.clone(), ch_s("mic")));
+        st.slots.insert("xl0::key_1".into(), SlotInstance::new(ch_act.clone(), ch_s("spotify")));
+        st.slots.insert("xl0::key_9".into(), SlotInstance::new(ch_act.clone(), ch_s("spotify")));
+        st.slots.insert("xl0::key_2".into(), SlotInstance::new(mix_act.clone(), mix_s("personal")));
+        st.slots.insert("xl0::key_10".into(), SlotInstance::new(mix_act.clone(), mix_s("personal")));
+
+        // Stacked 2nd pair directly underneath Col 0 (rows 2-3: key_16 + key_24) even with same action & target!
+        st.slots.insert("xl0::key_16".into(), SlotInstance::new(ch_act.clone(), ch_s("mic")));
+        st.slots.insert("xl0::key_24".into(), SlotInstance::new(ch_act.clone(), ch_s("mic")));
+
+        // Col 3: SubMix (personal + discord)
+        st.slots.insert("xl0::key_3".into(), SlotInstance::new(sub_act.clone(), sub_s("personal", "discord")));
+        st.slots.insert("xl0::key_11".into(), SlotInstance::new(sub_act.clone(), sub_s("personal", "discord")));
+
+        // Col 4: Two DIFFERENT channels stacked vertically (must stay standalone 1x1!)
+        st.slots.insert("xl0::key_4".into(), SlotInstance::new(ch_act.clone(), ch_s("mic")));
+        st.slots.insert("xl0::key_12".into(), SlotInstance::new(ch_act.clone(), ch_s("spotify")));
+
+        // Col 5: Same channel, but bottom is Push-to-Mute (specialty mode must NOT auto-stitch!)
+        let mut ptm = ch_s("discord");
+        ptm.insert("key_mode".into(), json!("ptm"));
+        st.slots.insert("xl0::key_5".into(), SlotInstance::new(ch_act.clone(), ch_s("discord")));
+        st.slots.insert("xl0::key_13".into(), SlotInstance::new(ch_act, ptm));
+
+        let pairs = st.resolve_device_vertical_pairs("xl0", &wc);
+
+        assert_eq!(pairs.get("xl0::key_0"), Some(&SliderPairRole::Top { bottom_slot: "xl0::key_8".into() }));
+        assert_eq!(pairs.get("xl0::key_8"), Some(&SliderPairRole::Bottom { top_slot: "xl0::key_0".into() }));
+        assert_eq!(pairs.get("xl0::key_1"), Some(&SliderPairRole::Top { bottom_slot: "xl0::key_9".into() }));
+        assert_eq!(pairs.get("xl0::key_9"), Some(&SliderPairRole::Bottom { top_slot: "xl0::key_1".into() }));
+        assert_eq!(pairs.get("xl0::key_2"), Some(&SliderPairRole::Top { bottom_slot: "xl0::key_10".into() }));
+        assert_eq!(pairs.get("xl0::key_10"), Some(&SliderPairRole::Bottom { top_slot: "xl0::key_2".into() }));
+        assert_eq!(pairs.get("xl0::key_16"), Some(&SliderPairRole::Top { bottom_slot: "xl0::key_24".into() }));
+        assert_eq!(pairs.get("xl0::key_24"), Some(&SliderPairRole::Bottom { top_slot: "xl0::key_16".into() }));
+        assert_eq!(pairs.get("xl0::key_3"), Some(&SliderPairRole::Top { bottom_slot: "xl0::key_11".into() }));
+        assert_eq!(pairs.get("xl0::key_11"), Some(&SliderPairRole::Bottom { top_slot: "xl0::key_3".into() }));
+
+        // Different targets & specialty key modes stay strictly standalone 1x1
+        assert!(!pairs.contains_key("xl0::key_4"));
+        assert!(!pairs.contains_key("xl0::key_12"));
+        assert!(!pairs.contains_key("xl0::key_5"));
+        assert!(!pairs.contains_key("xl0::key_13"));
+    }
+
+    #[tokio::test]
+    async fn live_drop_option_b_inherits_only_from_aged_unpaired_same_column_neighbor() {
+        let (mut st, wc) = make_test_state_with_xl_grid();
+        let ch_act = format!("{PLUGIN_ID}::ChannelMaster");
+        let now = Instant::now();
+        let old = now - Duration::from_secs(3);
+
+        let mut spotify = HashMap::new();
+        spotify.insert("channel_id".into(), json!("spotify"));
+        spotify.insert("channel_name".into(), json!("Spotify"));
+        spotify.insert("show_slider_label".into(), json!(true));
+
+        // 1. Aged unpaired Spotify key at (0, 1) -> fresh drop at (1, 1) inherits Spotify
+        st.slots.insert("xl0::key_1".into(), SlotInstance::new_at(ch_act.clone(), spotify.clone(), old));
+        let inherited = st
+            .try_live_drop_inherit_settings("xl0::key_9", &ch_act, &wc, now)
+            .expect("fresh drop below aged unpaired key should inherit target");
+        assert_eq!(inherited.get("channel_id").and_then(|v| v.as_str()), Some("spotify"));
+        assert_eq!(inherited.get("show_slider_label").and_then(|v| v.as_bool()), Some(true));
+
+        // 2. Adjacent column (0, 2) must NEVER inherit horizontally from (0, 1)
+        assert!(st.try_live_drop_inherit_settings("xl0::key_2", &ch_act, &wc, now).is_none());
+
+        // 3. Once (0, 1) + (1, 1) are paired, dropping on row 2 (2, 1 = key_17) must NOT inherit/steal row 1
+        st.slots.insert("xl0::key_9".into(), SlotInstance::new_at(ch_act.clone(), inherited, old));
+        assert!(st.try_live_drop_inherit_settings("xl0::key_17", &ch_act, &wc, now).is_none());
+
+        // 4. Page-load burst (< 500ms old neighbor at (0, 4)) must NEVER mutate on reload
+        st.slots.insert("xl0::key_4".into(), SlotInstance::new_at(ch_act.clone(), spotify, now));
+        assert!(st.try_live_drop_inherit_settings("xl0::key_12", &ch_act, &wc, now).is_none());
+    }
+
+    #[test]
+    fn vertical_slider_keys_render_clean_144x144_pngs_across_all_modes() {
+        for (is_top, connected, muted, live_meter, show_label) in [
+            (true, true, false, true, false),
+            (false, true, false, true, true),
+            (true, true, true, true, true),
+            (false, true, false, false, true),
+            (true, false, false, true, true),
+            (false, false, false, true, true),
+        ] {
+            let pm = render_vertical_slider_key(&VerticalSliderKeyParams {
+                connected,
+                is_top,
+                title: "Spotify",
+                volume: 74,
+                muted,
+                fmt: VolumeFormat::Percent,
+                live_meter,
+                peak: 0.68,
+                peak_hold: 0.72,
+                slider_color: [145, 70, 255, 255],
+                show_label,
+                game_art: None,
+            });
+            assert_eq!((pm.width(), pm.height()), (144, 144));
+            let png = pixmap_to_png(&pm).expect("slider png");
+            assert!(png.len() > 300 && png.len() < 30_000, "png={}B", png.len());
         }
     }
 }

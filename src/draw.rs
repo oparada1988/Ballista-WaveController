@@ -92,7 +92,7 @@ pub fn blend_rgb(fg: [u8; 4], bg: [u8; 4], alpha: f32) -> [u8; 4] {
     ]
 }
 
-fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     if w <= 0.1 || h <= 0.1 {
         return None;
     }
@@ -117,6 +117,24 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia
     }
     pb.close();
     pb.finish()
+}
+
+pub fn fill_rect_masked(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    col: [u8; 4],
+    mask: Option<&tiny_skia::Mask>,
+) {
+    let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(rgba_color(col));
+    paint.anti_alias = true;
+    pm.fill_rect(rect, &paint, Transform::identity(), mask);
 }
 
 pub fn fill_rounded_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, col: [u8; 4]) {
