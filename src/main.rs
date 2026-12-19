@@ -369,7 +369,7 @@ impl PluginState {
     fn build_action_metas(plugin_dir: Option<&Path>) -> Vec<BridgeActionMeta> {
         let fx_svg = Self::resolve_asset_svg(plugin_dir, "assets/wave-fx-symbolic.svg");
         let effect_svg = Self::resolve_asset_svg(plugin_dir, "assets/wave-effect-symbolic.svg");
-        let xlr_svg = Self::resolve_asset_svg(plugin_dir, "assets/elgato-wave-xlr-symbolic.svg");
+        let wave_hw_svg = Self::resolve_asset_svg(plugin_dir, "assets/wavecontroller-symbolic.svg");
 
         // Strictly monochrome symbolic icons in Ballista's Actions sidebar
         // (adapts automatically to Midnight Dark, System Dark, and System Light themes).
@@ -431,7 +431,7 @@ impl PluginState {
             (
                 "HardwareControl",
                 "Wave Hardware",
-                &xlr_svg,
+                &wave_hw_svg,
                 "audio-input-microphone-symbolic",
                 true,
                 true,

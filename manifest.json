@@ -1,7 +1,7 @@
 {
   "id": "com_oparada_BallistaWaveController",
   "name": "WaveController",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "author": "oparada1988",
   "license": "GPL-3.0-or-later",
   "runtime": "ballista",
@@ -80,7 +80,7 @@
       "id": "com_oparada_BallistaWaveController::HardwareControl",
       "name": "Wave Hardware",
       "description": "Toggle or cycle Elgato Wave hardware controls: 48V Phantom Power, Clipguard, Low-Cut Filter, or Low-Impedance Mode",
-      "icon": "assets/elgato-wave-xlr-symbolic.svg",
+      "icon": "assets/wavecontroller-symbolic.svg",
       "surfaces": ["keys", "dials", "touchscreen"],
       "states": ["Off", "Active"]
     },
