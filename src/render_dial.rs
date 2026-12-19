@@ -1084,6 +1084,8 @@ pub fn render_hardware_dial(
     active: bool,
     accent: [u8; 4],
     pal: WavePalette,
+    icon_ident: &str,
+    device_subtitle: &str,
 ) -> Pixmap {
     let s = 2.0f32;
     let w = 200.0 * s;
@@ -1099,18 +1101,23 @@ pub fn render_hardware_dial(
     };
     stroke_rounded_rect(&mut pm, 1.0 * s, 1.0 * s, w - 2.0 * s, h - 2.0 * s, 10.0 * s, border, if active { 1.6 * s } else { 1.2 * s });
 
-    draw_symbolic_icon(
-        &mut pm,
-        SymIcon::WaveXlr,
-        28.0 * s,
-        32.0 * s,
-        (26.0 * s) as u32,
-        if active && connected && hw_online { accent } else { pal.text_secondary },
-    );
+    let ic_col = if active && connected && hw_online { accent } else { pal.text_secondary };
+    if !draw_resolved_icon(&mut pm, icon_ident, 28.0 * s, 32.0 * s, (26.0 * s) as u32, ic_col, true) {
+        draw_symbolic_icon(&mut pm, SymIcon::WaveLogo, 28.0 * s, 32.0 * s, (26.0 * s) as u32, ic_col);
+    }
     draw_text(&mut pm, title, 48.0 * s, 29.0 * s, 14.5 * s, 140.0 * s, true, TextAlign::Left, pal.text_primary, false);
+    let sub_label = if !connected {
+        "WaveController Offline"
+    } else if !hw_online {
+        "Hardware Offline"
+    } else if !device_subtitle.trim().is_empty() {
+        device_subtitle.trim()
+    } else {
+        "Elgato Wave Hardware"
+    };
     draw_text(
         &mut pm,
-        if !connected { "WaveController Offline" } else if !hw_online { "Hardware Offline" } else { "Elgato Wave Hardware" },
+        sub_label,
         48.0 * s,
         44.0 * s,
         10.5 * s,

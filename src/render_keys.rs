@@ -1016,6 +1016,7 @@ pub fn render_hardware_key(
     status_label: &str,
     active: bool,
     accent: [u8; 4],
+    icon_ident: &str,
 ) -> Pixmap {
     let mut pm = Pixmap::new(144, 144).unwrap();
     let online = connected && hw_online;
@@ -1029,7 +1030,9 @@ pub fn render_hardware_key(
     } else {
         [220, 226, 238, 240]
     };
-    draw_symbolic_icon(&mut pm, SymIcon::WaveXlr, 72.0, 50.0, 56, ic_col);
+    if !draw_resolved_icon(&mut pm, icon_ident, 72.0, 50.0, 56, ic_col, true) {
+        draw_symbolic_icon(&mut pm, SymIcon::WaveLogo, 72.0, 50.0, 56, ic_col);
+    }
     let t_sz = fit_font_size(title, 13.5, 10.5, 128.0, true);
     draw_text(&mut pm, title, 72.0, 104.0, t_sz, 128.0, true, TextAlign::Center, [246, 248, 255, 255], true);
     let sub = if !online { "Offline" } else { status_label };
@@ -1295,7 +1298,7 @@ pub fn generate_store_assets(root: &Path) -> Result<(), String> {
         device_flash: None,
         game_art: None,
     });
-    let d_hw = render_hardware_dial(true, true, "Clipguard", "ACTIVE", true, amber, WavePalette::midnight(amber));
+    let d_hw = render_hardware_dial(true, true, "Clipguard", "ACTIVE", true, amber, WavePalette::midnight(amber), "elgato-wave-xlr-symbolic", "Wave XLR");
     let d_fx = render_fx_dial(true, "Wave XLR", true, purple);
 
     // 2. assets/thumbnail.png — preserve handcrafted official hero banner if present

@@ -1893,6 +1893,57 @@ impl PluginState {
         self.render_and_emit_slot(slot, emitter, true);
     }
 
+    fn hardware_icon_from_name(name: &str) -> Option<&'static str> {
+        let dev = name.to_ascii_lowercase();
+        if dev.contains("xlr dock") || dev.contains("xlr_dock") || dev.contains("00c7") || dev.contains("00a6") {
+            Some("elgato-xlr-dock-mk2-symbolic")
+        } else if dev.contains("wave xlr pro")
+            || dev.contains("wave_xlr_pro")
+            || dev.contains("wave xlr mk.2")
+            || dev.contains("wave_xlr_mk.2")
+            || dev.contains("wave xlr mk2")
+            || dev.contains("wave_xlr_mk2")
+            || dev.contains("00b6")
+            || dev.contains("00b4")
+        {
+            Some("elgato-wave-xlr-mk2-symbolic")
+        } else if dev.contains("wave:3")
+            || dev.contains("wave 3")
+            || dev.contains("wave_3")
+            || dev.contains("wave:1")
+            || dev.contains("wave 1")
+            || dev.contains("wave_1")
+            || dev.contains("wave neo")
+            || dev.contains("0070")
+            || dev.contains("0088")
+        {
+            Some("elgato-wave-3-symbolic")
+        } else if dev.contains("wave xlr") || dev.contains("wave_xlr") || dev.contains("007d") {
+            Some("elgato-wave-xlr-symbolic")
+        } else {
+            None
+        }
+    }
+
+    fn resolve_hardware_icon(wc: &WcState) -> String {
+        // Priority 1: Exact symbolic icon WaveController currently displays on the active Wave hardware channel
+        if let Some(ch) = wc.channels.iter().find(|c| c.is_wave_hardware()) {
+            let ic = ch.icon.trim();
+            if !ic.is_empty()
+                && ic != "network-offline-symbolic"
+                && ic != "audio-input-microphone-symbolic"
+            {
+                return ic.to_string();
+            }
+        }
+        // Priority 2: Smart match from the live connected hardware device_name
+        if let Some(mapped) = Self::hardware_icon_from_name(&wc.hardware.device_name) {
+            return mapped.to_string();
+        }
+        // Priority 3: On-brand WaveController waveform fallback when offline or generic device
+        "wavecontroller-symbolic".to_string()
+    }
+
     fn resolve_channel_icon(wc: &WcState, ch_id: &str) -> String {
         if let Some(c) = wc.find_channel(ch_id) {
             if c.ch_type.eq_ignore_ascii_case("virtual") {
@@ -1906,9 +1957,8 @@ impl PluginState {
                 if (c.id.eq_ignore_ascii_case("mic") || c.id.eq_ignore_ascii_case("microphone"))
                     && c.icon == "audio-input-microphone-symbolic"
                 {
-                    let dev = wc.hardware.device_name.to_ascii_lowercase();
-                    if dev.contains("xlr") || dev.contains("wave") {
-                        return "elgato-wave-xlr-symbolic".into();
+                    if let Some(mapped) = Self::hardware_icon_from_name(&wc.hardware.device_name) {
+                        return mapped.into();
                     }
                 }
                 return c.icon.clone();
@@ -1933,9 +1983,8 @@ impl PluginState {
                 }
             }
             if c.is_wave_hardware() {
-                let dev = wc.hardware.device_name.to_ascii_lowercase();
-                if dev.contains("xlr") || dev.contains("wave") {
-                    return "elgato-wave-xlr-symbolic".into();
+                if let Some(mapped) = Self::hardware_icon_from_name(&wc.hardware.device_name) {
+                    return mapped.into();
                 }
                 return "audio-input-microphone-symbolic".into();
             }
@@ -3013,8 +3062,15 @@ impl PluginState {
                     def_title.to_string()
                 };
                 let pal = Self::palette_for(&wc, accent);
+                let hw_icon = Self::resolve_hardware_icon(&wc);
+                let dev_sub = wc
+                    .hardware
+                    .device_name
+                    .strip_prefix("Elgato ")
+                    .unwrap_or(&wc.hardware.device_name)
+                    .to_string();
                 let sig = format!(
-                    "hw|{func}|{title}|{status}|{active}|{}|{}",
+                    "hw|{func}|{title}|{status}|{active}|{}|{}|{hw_icon}|{dev_sub}",
                     wc.connected, wc.hardware.is_connected
                 );
                 let pm = if is_dial {
@@ -3026,6 +3082,8 @@ impl PluginState {
                         active,
                         accent,
                         pal,
+                        &hw_icon,
+                        &dev_sub,
                     )
                 } else {
                     render_hardware_key(
@@ -3035,6 +3093,7 @@ impl PluginState {
                         &status,
                         active,
                         accent,
+                        &hw_icon,
                     )
                 };
                 let state_idx = if !is_dial {
@@ -3617,6 +3676,39 @@ mod tests {
         }
         let sel = PluginState::resolve_asset_svg(Some(root), "assets/wavecontroller-symbolic.svg");
         assert!(sel.ends_with("-symbolic.svg") && Path::new(&sel).is_file());
+    }
+
+    #[test]
+    fn hardware_action_icon_follows_connected_elgato_device() {
+        let mut wc = WcState::default();
+        assert_eq!(PluginState::resolve_hardware_icon(&wc), "wavecontroller-symbolic");
+
+        wc.hardware.device_name = "Elgato Wave XLR Dock MK.2".into();
+        assert_eq!(PluginState::resolve_hardware_icon(&wc), "elgato-xlr-dock-mk2-symbolic");
+
+        wc.hardware.device_name = "Elgato Wave XLR MK.2".into();
+        assert_eq!(PluginState::resolve_hardware_icon(&wc), "elgato-wave-xlr-mk2-symbolic");
+
+        wc.hardware.device_name = "Elgato Wave:3".into();
+        assert_eq!(PluginState::resolve_hardware_icon(&wc), "elgato-wave-3-symbolic");
+
+        wc.hardware.device_name = "Elgato Wave XLR".into();
+        assert_eq!(PluginState::resolve_hardware_icon(&wc), "elgato-wave-xlr-symbolic");
+
+        // Channel icon from WaveController takes priority (including custom user icons)
+        wc.channels.push(wc_client::WcChannel {
+            id: "mic".into(),
+            name: "Elgato Wave XLR Dock MK.2".into(),
+            icon: "elgato-xlr-dock-mk2-symbolic".into(),
+            ..Default::default()
+        });
+        assert_eq!(PluginState::resolve_hardware_icon(&wc), "elgato-xlr-dock-mk2-symbolic");
+
+        // Key and dial renderers accept all device icons cleanly
+        let key_pm = render_hardware_key(true, true, "48V Phantom", "OFF", false, [245, 158, 11, 255], "elgato-xlr-dock-mk2-symbolic");
+        assert_eq!((key_pm.width(), key_pm.height()), (144, 144));
+        let dial_pm = render_hardware_dial(true, true, "48V Phantom", "48V ON", true, [245, 158, 11, 255], WavePalette::midnight([145, 70, 255, 255]), "elgato-xlr-dock-mk2-symbolic", "Wave XLR Dock MK.2");
+        assert_eq!((dial_pm.width(), dial_pm.height()), (200, 100));
     }
 
     #[test]

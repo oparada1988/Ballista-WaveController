@@ -9,6 +9,9 @@ use tiny_skia::Pixmap;
 pub enum SymIcon {
     WaveLogo,
     WaveXlr,
+    WaveXlrMk2,
+    XlrDockMk2,
+    Wave3,
     WaveFx,
     WaveEffect,
     Mic,
@@ -40,6 +43,9 @@ fn svg_source(icon: SymIcon) -> &'static str {
     match icon {
         SymIcon::WaveLogo => include_str!("../assets/wavecontroller-symbolic.svg"),
         SymIcon::WaveXlr => include_str!("../assets/elgato-wave-xlr-symbolic.svg"),
+        SymIcon::WaveXlrMk2 => include_str!("../assets/elgato-wave-xlr-mk2-symbolic.svg"),
+        SymIcon::XlrDockMk2 => include_str!("../assets/elgato-xlr-dock-mk2-symbolic.svg"),
+        SymIcon::Wave3 => include_str!("../assets/elgato-wave-3-symbolic.svg"),
         SymIcon::WaveFx => include_str!("../assets/wave-fx-symbolic.svg"),
         SymIcon::WaveEffect => include_str!("../assets/wave-effect-symbolic.svg"),
         SymIcon::Mic => include_str!("../assets/icons/audio-input-microphone-symbolic.svg"),
@@ -230,6 +236,15 @@ pub fn map_named_symbolic(ident: &str) -> Option<SymIcon> {
     let low = ident.trim().to_ascii_lowercase();
     match low.as_str() {
         "elgato-wave-xlr-symbolic" | "elgato-wave-xlr" | "wave-xlr" => Some(SymIcon::WaveXlr),
+        "elgato-wave-xlr-mk2-symbolic" | "elgato-wave-xlr-mk2" | "wave-xlr-mk2" => {
+            Some(SymIcon::WaveXlrMk2)
+        }
+        "elgato-xlr-dock-mk2-symbolic" | "elgato-xlr-dock-symbolic" | "xlr-dock-mk2" => {
+            Some(SymIcon::XlrDockMk2)
+        }
+        "elgato-wave-3-symbolic" | "elgato-wave-mic-symbolic" | "elgato-wave-3" => {
+            Some(SymIcon::Wave3)
+        }
         "wavecontroller-tray-symbolic" | "wavecontroller-symbolic" => Some(SymIcon::WaveLogo),
         "audio-input-microphone-symbolic" | "audio-input-microphone" | "microphone" => {
             Some(SymIcon::Mic)
@@ -483,6 +498,9 @@ mod tests {
         let all = [
             SymIcon::WaveLogo,
             SymIcon::WaveXlr,
+            SymIcon::WaveXlrMk2,
+            SymIcon::XlrDockMk2,
+            SymIcon::Wave3,
             SymIcon::WaveFx,
             SymIcon::WaveEffect,
             SymIcon::Mic,

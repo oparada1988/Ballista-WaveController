@@ -73,6 +73,10 @@ impl WcChannel {
             || id.contains("xlr")
             || id.contains("wave")
             || icon == "elgato-wave-xlr-symbolic"
+            || icon == "elgato-wave-xlr-mk2-symbolic"
+            || icon == "elgato-xlr-dock-mk2-symbolic"
+            || icon == "elgato-wave-3-symbolic"
+            || icon == "elgato-wave-mic-symbolic"
             || (self.is_source() && (name.contains("wave") || name.contains("elgato")))
     }
 
