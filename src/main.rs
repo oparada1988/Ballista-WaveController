@@ -2319,13 +2319,15 @@ impl PluginState {
         match stem {
             "ChannelMaster" => {
                 let ch_id = inst.configured_channel_id(&wc, false);
-                let (vol, muted) = wc.channel_master_vol(&ch_id);
+                let (live_vol, muted) = wc.channel_master_vol(&ch_id);
+                let vol = inst.effective_volume(live_vol, now);
                 match event {
                     "turn" => {
                         let step = inst.step_size(self.config.default_step);
                         let new_vol = (vol + delta * step).clamp(0, 100);
                         self.wc.set_channel_volume(&ch_id, new_vol, None, None);
                         if let Some(s) = self.slots.get_mut(slot) {
+                            s.optimistic_vol = Some((new_vol, now));
                             s.vu.last_adjust_at = Some(now);
                         }
                     }
@@ -2357,13 +2359,15 @@ impl PluginState {
             "SubMix" => {
                 let ch_id = inst.configured_channel_id(&wc, false);
                 let mx_id = inst.configured_mix_id(&wc);
-                let (vol, muted, _) = wc.submix_vol(&ch_id, &mx_id);
+                let (live_vol, muted, _) = wc.submix_vol(&ch_id, &mx_id);
+                let vol = inst.effective_volume(live_vol, now);
                 match event {
                     "turn" => {
                         let step = inst.step_size(self.config.default_step);
                         let new_vol = (vol + delta * step).clamp(0, 100);
                         self.wc.set_channel_volume(&ch_id, new_vol, Some(&mx_id), None);
                         if let Some(s) = self.slots.get_mut(slot) {
+                            s.optimistic_vol = Some((new_vol, now));
                             s.vu.last_adjust_at = Some(now);
                         }
                     }
@@ -2376,7 +2380,8 @@ impl PluginState {
 
             "MixMaster" => {
                 let mx_id = inst.configured_mix_id(&wc);
-                let (vol, muted) = wc.mix_master_vol(&mx_id);
+                let (live_vol, muted) = wc.mix_master_vol(&mx_id);
+                let vol = inst.effective_volume(live_vol, now);
                 let is_sink = wc.find_mix(&mx_id).map(|m| !m.is_source_mix()).unwrap_or(true);
                 match event {
                     "turn" => {
@@ -2384,6 +2389,7 @@ impl PluginState {
                         let new_vol = (vol + delta * step).clamp(0, 100);
                         self.wc.set_mix_master_volume(&mx_id, new_vol, None);
                         if let Some(s) = self.slots.get_mut(slot) {
+                            s.optimistic_vol = Some((new_vol, now));
                             s.vu.last_adjust_at = Some(now);
                         }
                     }

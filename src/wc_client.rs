@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, Notify};
@@ -421,10 +421,78 @@ const BUILTIN_DSP_SPECS: &[(&str, &str, &str, bool)] = &[
     ("dsp_limiter", "Broadcast Peak Limiter", "Dynamics", true),
 ];
 
+const LOCAL_WRITE_HOLD_MS: u64 = 450;
+
+fn hold_key_mix(mix_id: &str) -> String {
+    format!("mix:{}", mix_id.to_lowercase())
+}
+
+fn hold_key_channel_master(ch_id: &str) -> String {
+    format!("ch_master:{}", ch_id.to_lowercase())
+}
+
+fn hold_key_submix(ch_id: &str, mix_id: &str) -> String {
+    format!("ch_submix:{}:{}", ch_id.to_lowercase(), mix_id.to_lowercase())
+}
+
+fn is_target_held(holds: &HashMap<String, Instant>, key: &str, now: Instant) -> bool {
+    holds
+        .get(key)
+        .map(|ts| now.saturating_duration_since(*ts) < Duration::from_millis(LOCAL_WRITE_HOLD_MS))
+        .unwrap_or(false)
+}
+
+fn volume_cmd_coalesce_key(cmd: &Value) -> Option<String> {
+    let name = cmd.get("command").and_then(|v| v.as_str())?;
+    match name {
+        "set_mix_master_volume" | "set_mix_volume" => {
+            let mx = cmd.get("mix_id").and_then(|v| v.as_str())?;
+            Some(hold_key_mix(mx))
+        }
+        "set_volume" => {
+            let ch = cmd.get("channel_id").and_then(|v| v.as_str())?;
+            if let Some(mx) = cmd.get("mix_id").and_then(|v| v.as_str()) {
+                Some(hold_key_submix(ch, mx))
+            } else {
+                Some(hold_key_channel_master(ch))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Collapses superseded queued volume commands for the same target into a single
+/// latest-value command while preserving any `muted` flag and non-volume command order.
+fn coalesce_queued_commands(batch: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(batch.len());
+    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+
+    for cmd in batch {
+        if let Some(key) = volume_cmd_coalesce_key(&cmd) {
+            if let Some(&prev_idx) = key_to_idx.get(&key) {
+                let mut merged = cmd;
+                if merged.get("muted").is_none() {
+                    if let Some(prev_muted) = out[prev_idx].get("muted").cloned() {
+                        if let Some(obj) = merged.as_object_mut() {
+                            obj.insert("muted".into(), prev_muted);
+                        }
+                    }
+                }
+                out[prev_idx] = merged;
+                continue;
+            }
+            key_to_idx.insert(key, out.len());
+        }
+        out.push(cmd);
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct WcClient {
     pub state: Arc<RwLock<WcState>>,
     cmd_tx: mpsc::UnboundedSender<Value>,
+    local_write_holds: Arc<RwLock<HashMap<String, Instant>>>,
     meters_wanted: Arc<AtomicBool>,
     fx_channels: Arc<RwLock<HashSet<String>>>,
     refresh_notify: Arc<Notify>,
@@ -439,6 +507,7 @@ impl WcClient {
         load_config_fallback(&state, &mut None);
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let local_write_holds = Arc::new(RwLock::new(HashMap::new()));
         let meters_wanted = Arc::new(AtomicBool::new(false));
         let fx_channels = Arc::new(RwLock::new(HashSet::new()));
         let refresh_notify = Arc::new(Notify::new());
@@ -447,6 +516,7 @@ impl WcClient {
         let client = Self {
             state: state.clone(),
             cmd_tx,
+            local_write_holds: local_write_holds.clone(),
             meters_wanted: meters_wanted.clone(),
             fx_channels: fx_channels.clone(),
             refresh_notify: refresh_notify.clone(),
@@ -457,6 +527,7 @@ impl WcClient {
         // 1. Background async telemetry poller
         {
             let state = state.clone();
+            let local_write_holds = local_write_holds.clone();
             let meters_wanted = meters_wanted.clone();
             let fx_channels = fx_channels.clone();
             let refresh_notify = refresh_notify.clone();
@@ -465,6 +536,7 @@ impl WcClient {
             tokio::spawn(async move {
                 run_poller_loop(
                     state,
+                    local_write_holds,
                     meters_wanted,
                     fx_channels,
                     refresh_notify,
@@ -521,6 +593,8 @@ impl WcClient {
 
     pub fn set_channel_volume(&self, ch_id: &str, volume: i32, mix_id: Option<&str>, muted: Option<bool>) {
         let vol = volume.clamp(0, 100);
+        let now = Instant::now();
+        let mut hold_keys = Vec::new();
         if let Ok(mut st) = self.state.write() {
             if let Some(mx) = mix_id {
                 let entry = st
@@ -533,12 +607,28 @@ impl WcClient {
                 if let Some(m) = muted {
                     entry.muted = m;
                 }
+                hold_keys.push(hold_key_submix(ch_id, mx));
             } else {
+                let is_linked = st.is_channel_linked(ch_id);
                 let entry = st.master_states.entry(ch_id.to_string()).or_default();
                 entry.volume = vol;
                 if let Some(m) = muted {
                     entry.muted = m;
                 }
+                hold_keys.push(hold_key_channel_master(ch_id));
+                if is_linked {
+                    if let Some(sub_map) = st.channel_states.get_mut(ch_id) {
+                        for (mx_k, sub) in sub_map.iter_mut() {
+                            sub.volume = vol;
+                            hold_keys.push(hold_key_submix(ch_id, mx_k));
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut holds) = self.local_write_holds.write() {
+            for k in hold_keys {
+                holds.insert(k, now);
             }
         }
         let mut obj = json!({
@@ -557,12 +647,16 @@ impl WcClient {
 
     pub fn set_mix_master_volume(&self, mix_id: &str, volume: i32, muted: Option<bool>) {
         let vol = volume.clamp(0, 100);
+        let now = Instant::now();
         if let Ok(mut st) = self.state.write() {
             let entry = st.mix_states.entry(mix_id.to_string()).or_default();
             entry.volume = vol;
             if let Some(m) = muted {
                 entry.muted = m;
             }
+        }
+        if let Ok(mut holds) = self.local_write_holds.write() {
+            holds.insert(hold_key_mix(mix_id), now);
         }
         let mut obj = json!({
             "command": "set_mix_master_volume",
@@ -778,52 +872,58 @@ async fn run_command_loop(
         tokio::net::unix::OwnedWriteHalf,
     )> = None;
 
-    while let Some(cmd) = rx.recv().await {
-        let cmd_name = cmd
-            .get("command")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let mut resp = None;
-        for attempt in 0..2 {
-            if conn.is_none() {
-                if let Some(stream) = connect_wavecontroller().await {
-                    let (r, w) = stream.into_split();
-                    conn = Some((BufReader::new(r), w));
-                } else {
-                    break;
-                }
-            }
-            if let Some((ref mut r, ref mut w)) = conn {
-                if let Some(val) = rpc_call(r, w, &cmd).await {
-                    resp = Some(val);
-                    break;
-                }
-                conn = None;
-                if attempt == 1 {
-                    break;
-                }
-            }
+    while let Some(first_cmd) = rx.recv().await {
+        let mut batch = vec![first_cmd];
+        while let Ok(next_cmd) = rx.try_recv() {
+            batch.push(next_cmd);
         }
+        for cmd in coalesce_queued_commands(batch) {
+            let cmd_name = cmd
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
 
-        if let Some(res) = resp {
-            apply_command_response(&state, &cmd_name, &cmd, &res);
-            if matches!(
-                cmd_name.as_str(),
-                "cycle_mix_target_device"
-                    | "set_mix_target_device"
-                    | "toggle_fx"
-                    | "toggle_channel_effect"
-                    | "toggle_phantom_power"
-                    | "toggle_clipguard"
-                    | "set_low_cut"
-                    | "toggle_low_impedance"
-                    | "toggle_compact_mode"
-            ) {
-                refresh_notify.notify_one();
+            let mut resp = None;
+            for attempt in 0..2 {
+                if conn.is_none() {
+                    if let Some(stream) = connect_wavecontroller().await {
+                        let (r, w) = stream.into_split();
+                        conn = Some((BufReader::new(r), w));
+                    } else {
+                        break;
+                    }
+                }
+                if let Some((ref mut r, ref mut w)) = conn {
+                    if let Some(val) = rpc_call(r, w, &cmd).await {
+                        resp = Some(val);
+                        break;
+                    }
+                    conn = None;
+                    if attempt == 1 {
+                        break;
+                    }
+                }
             }
-            state_notify.notify_one();
+
+            if let Some(res) = resp {
+                apply_command_response(&state, &cmd_name, &cmd, &res);
+                if matches!(
+                    cmd_name.as_str(),
+                    "cycle_mix_target_device"
+                        | "set_mix_target_device"
+                        | "toggle_fx"
+                        | "toggle_channel_effect"
+                        | "toggle_phantom_power"
+                        | "toggle_clipguard"
+                        | "set_low_cut"
+                        | "toggle_low_impedance"
+                        | "toggle_compact_mode"
+                ) {
+                    refresh_notify.notify_one();
+                }
+                state_notify.notify_one();
+            }
         }
     }
 }
@@ -907,6 +1007,7 @@ fn apply_command_response(state: &Arc<RwLock<WcState>>, cmd_name: &str, req: &Va
 
 async fn run_poller_loop(
     state: Arc<RwLock<WcState>>,
+    local_write_holds: Arc<RwLock<HashMap<String, Instant>>>,
     meters_wanted: Arc<AtomicBool>,
     fx_channels: Arc<RwLock<HashSet<String>>>,
     refresh_notify: Arc<Notify>,
@@ -967,7 +1068,8 @@ async fn run_poller_loop(
 
                 if let Some(res) = rpc_call(r, w, &json!({"command": "get_channels"})).await {
                     if res.get("status").and_then(|v| v.as_str()) == Some("ok") {
-                        apply_channels_response(&state, &res);
+                        let holds = local_write_holds.read().map(|h| h.clone()).unwrap_or_default();
+                        apply_channels_response(&state, &res, &holds, Instant::now());
                     }
                 } else {
                     ok = false;
@@ -1019,7 +1121,8 @@ async fn run_poller_loop(
             if ok {
                 if let Some(res) = rpc_call(r, w, &json!({"command": "get_peaks"})).await {
                     if res.get("status").and_then(|v| v.as_str()) == Some("ok") {
-                        apply_peaks_response(&state, &res);
+                        let holds = local_write_holds.read().map(|h| h.clone()).unwrap_or_default();
+                        apply_peaks_response(&state, &res, &holds, Instant::now());
                         state_notify.notify_one();
                     }
                 } else {
@@ -1138,7 +1241,51 @@ fn parse_volume_map(obj: &Value, default_vol: i32) -> HashMap<String, VolumeStat
     out
 }
 
-fn apply_channels_response(state: &Arc<RwLock<WcState>>, res: &Value) {
+fn merge_volume_map_with_holds(
+    existing: &mut HashMap<String, VolumeState>,
+    incoming: HashMap<String, VolumeState>,
+    holds: &HashMap<String, Instant>,
+    now: Instant,
+    key_fn: impl Fn(&str) -> String,
+) {
+    let mut merged = incoming;
+    for (id, prev) in existing.iter() {
+        if is_target_held(holds, &key_fn(id), now) {
+            merged.insert(id.clone(), *prev);
+        }
+    }
+    *existing = merged;
+}
+
+fn merge_channel_states_with_holds(
+    existing: &mut HashMap<String, HashMap<String, SubmixState>>,
+    incoming: HashMap<String, HashMap<String, SubmixState>>,
+    holds: &HashMap<String, Instant>,
+    now: Instant,
+) {
+    let mut merged = incoming;
+    for (ch_id, prev_mixes) in existing.iter() {
+        for (mx_id, prev_sub) in prev_mixes.iter() {
+            if is_target_held(holds, &hold_key_submix(ch_id, mx_id), now) {
+                let entry = merged
+                    .entry(ch_id.clone())
+                    .or_default()
+                    .entry(mx_id.clone())
+                    .or_insert(*prev_sub);
+                entry.volume = prev_sub.volume;
+                entry.muted = prev_sub.muted;
+            }
+        }
+    }
+    *existing = merged;
+}
+
+fn apply_channels_response(
+    state: &Arc<RwLock<WcState>>,
+    res: &Value,
+    holds: &HashMap<String, Instant>,
+    now: Instant,
+) {
     let Ok(mut st) = state.write() else {
         return;
     };
@@ -1245,13 +1392,13 @@ fn apply_channels_response(state: &Arc<RwLock<WcState>>, res: &Value) {
     }
 
     if let Some(s) = res.get("states") {
-        st.channel_states = parse_channel_states(s);
+        merge_channel_states_with_holds(&mut st.channel_states, parse_channel_states(s), holds, now);
     }
     if let Some(ms) = res.get("master_states") {
-        st.master_states = parse_volume_map(ms, 80);
+        merge_volume_map_with_holds(&mut st.master_states, parse_volume_map(ms, 80), holds, now, hold_key_channel_master);
     }
     if let Some(mx) = res.get("mix_states") {
-        st.mix_states = parse_volume_map(mx, 100);
+        merge_volume_map_with_holds(&mut st.mix_states, parse_volume_map(mx, 100), holds, now, hold_key_mix);
     }
     if let Some(aa) = res.get("assigned_apps").and_then(|v| v.as_object()) {
         st.assigned_apps = aa
@@ -1271,7 +1418,12 @@ fn apply_channels_response(state: &Arc<RwLock<WcState>>, res: &Value) {
     }
 }
 
-fn apply_peaks_response(state: &Arc<RwLock<WcState>>, res: &Value) {
+fn apply_peaks_response(
+    state: &Arc<RwLock<WcState>>,
+    res: &Value,
+    holds: &HashMap<String, Instant>,
+    now: Instant,
+) {
     let Ok(mut st) = state.write() else {
         return;
     };
@@ -1283,17 +1435,17 @@ fn apply_peaks_response(state: &Arc<RwLock<WcState>>, res: &Value) {
     }
     if let Some(mx) = res.get("mix_states") {
         if mx.is_object() {
-            st.mix_states = parse_volume_map(mx, 100);
+            merge_volume_map_with_holds(&mut st.mix_states, parse_volume_map(mx, 100), holds, now, hold_key_mix);
         }
     }
     if let Some(ms) = res.get("channel_master_states") {
         if ms.is_object() {
-            st.master_states = parse_volume_map(ms, 80);
+            merge_volume_map_with_holds(&mut st.master_states, parse_volume_map(ms, 80), holds, now, hold_key_channel_master);
         }
     }
     if let Some(cs) = res.get("channel_states") {
         if cs.is_object() {
-            st.channel_states = parse_channel_states(cs);
+            merge_channel_states_with_holds(&mut st.channel_states, parse_channel_states(cs), holds, now);
         }
     }
     if let Some(links) = res.get("channel_links").and_then(|v| v.as_object()) {
@@ -1672,5 +1824,76 @@ mod tests {
         assert_eq!(st.submix_peak("spotify", "obs_music").max(), 0.0);
         // Quiet mix NEVER falls back to "master"
         assert_eq!(st.mix_peak("chat_mix").max(), 0.0);
+    }
+
+    #[test]
+    fn peaks_poller_respects_local_write_holds_and_preserves_live_peaks() {
+        let state = Arc::new(RwLock::new(WcState::default()));
+        {
+            let mut st = state.write().unwrap();
+            st.mix_states.insert(
+                "personal_mix".into(),
+                VolumeState { volume: 62, muted: false },
+            );
+            st.master_states.insert(
+                "mic".into(),
+                VolumeState { volume: 54, muted: false },
+            );
+        }
+
+        let now = Instant::now();
+        let mut holds = HashMap::new();
+        holds.insert(hold_key_mix("personal_mix"), now);
+        holds.insert(hold_key_channel_master("mic"), now);
+
+        // Simulated stale 30 FPS get_peaks response arriving mid-turn
+        let stale_res = json!({
+            "status": "ok",
+            "peaks": { "mic": { "left": 0.42, "right": 0.40 } },
+            "mix_states": {
+                "personal_mix": { "volume": 84, "muted": false },
+                "chat_mix": { "volume": 95, "muted": false }
+            },
+            "channel_master_states": {
+                "mic": { "volume": 48, "muted": false }
+            }
+        });
+
+        apply_peaks_response(&state, &stale_res, &holds, now + Duration::from_millis(50));
+        {
+            let st = state.read().unwrap();
+            // Held targets MUST NOT be clobbered by stale poll
+            assert_eq!(st.mix_master_vol("personal_mix").0, 62);
+            assert_eq!(st.channel_master_vol("mic").0, 54);
+            // Unheld targets & live VU peaks still update immediately
+            assert_eq!(st.mix_master_vol("chat_mix").0, 95);
+            assert!((st.channel_peak("mic").left - 0.42).abs() < 0.001);
+        }
+
+        // Once the hold expires, authoritative server state syncs cleanly
+        apply_peaks_response(&state, &stale_res, &holds, now + Duration::from_millis(600));
+        {
+            let st = state.read().unwrap();
+            assert_eq!(st.mix_master_vol("personal_mix").0, 84);
+            assert_eq!(st.channel_master_vol("mic").0, 48);
+        }
+    }
+
+    #[test]
+    fn coalesce_queued_commands_collapses_same_target_volumes_and_preserves_mute() {
+        let batch = vec![
+            json!({"command": "set_mix_master_volume", "mix_id": "personal_mix", "volume": 80}),
+            json!({"command": "set_mix_master_volume", "mix_id": "personal_mix", "volume": 78, "muted": true}),
+            json!({"command": "set_volume", "channel_id": "mic", "volume": 50}),
+            json!({"command": "set_mix_master_volume", "mix_id": "personal_mix", "volume": 72}),
+            json!({"command": "set_volume", "channel_id": "mic", "volume": 58}),
+        ];
+        let collapsed = coalesce_queued_commands(batch);
+        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed[0]["mix_id"], "personal_mix");
+        assert_eq!(collapsed[0]["volume"], 72);
+        assert_eq!(collapsed[0]["muted"], true);
+        assert_eq!(collapsed[1]["channel_id"], "mic");
+        assert_eq!(collapsed[1]["volume"], 58);
     }
 }
